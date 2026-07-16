@@ -49,7 +49,7 @@ class PluginDefendersyncConfig extends CommonDBTM
     // ------------------------------------------------------------------
 
     /**
-     * @return array{api_url:string,tenant_id:string,client_id:string,client_secret:string,ssl_verify:bool,dry_run:bool,review_queue_enabled:bool,sync_enabled:bool,sync_batch_size:int,sync_cursor:int}
+     * @return array{api_url:string,tenant_id:string,client_id:string,client_secret:string,ssl_verify:bool,dry_run:bool,review_queue_enabled:bool,sync_enabled:bool,sync_batch_size:int,sync_cursor:int,sync_itemtypes:string,sync_active_itemtype:string}
      */
     public static function getConfig(): array
     {
@@ -70,6 +70,7 @@ class PluginDefendersyncConfig extends CommonDBTM
                 'tenant_id' => '', 'client_id' => '', 'client_secret' => '',
                 'ssl_verify' => true, 'dry_run' => false, 'review_queue_enabled' => true,
                 'sync_enabled' => true, 'sync_batch_size' => 0, 'sync_cursor' => 0,
+                'sync_itemtypes' => 'Computer', 'sync_active_itemtype' => 'Computer',
             ];
         }
 
@@ -83,6 +84,12 @@ class PluginDefendersyncConfig extends CommonDBTM
         $row['sync_enabled']    = (bool) ($row['sync_enabled'] ?? 1);
         $row['sync_batch_size'] = (int) ($row['sync_batch_size'] ?? 0);
         $row['sync_cursor']     = (int) ($row['sync_cursor'] ?? 0);
+        $row['sync_itemtypes']  = trim((string) ($row['sync_itemtypes'] ?? '')) !== ''
+            ? trim((string) $row['sync_itemtypes'])
+            : 'Computer';
+        $row['sync_active_itemtype'] = trim((string) ($row['sync_active_itemtype'] ?? '')) !== ''
+            ? trim((string) $row['sync_active_itemtype'])
+            : 'Computer';
 
         return $row;
     }
@@ -122,6 +129,19 @@ class PluginDefendersyncConfig extends CommonDBTM
             $apiUrl = 'https://api.securitycenter.microsoft.com';
         }
 
+        // Itemtypes enabled for the findings sync: one checkbox per supported
+        // itemtype (see PluginDefendersyncSync::SUPPORTED_ITEMTYPES). Falls
+        // back to 'Computer' if the admin unchecks everything — the sync
+        // would default to that anyway, but store it explicitly so the saved
+        // config accurately reflects what actually runs.
+        $itemtypes = [];
+        if (!empty($input['sync_itemtype_computer'])) {
+            $itemtypes[] = 'Computer';
+        }
+        if (!empty($input['sync_itemtype_networkequipment'])) {
+            $itemtypes[] = 'NetworkEquipment';
+        }
+
         $data = [
             'api_url'         => $apiUrl,
             'tenant_id'       => trim($input['tenant_id'] ?? ''),
@@ -130,6 +150,7 @@ class PluginDefendersyncConfig extends CommonDBTM
             'ssl_verify'      => (int) !empty($input['ssl_verify']),
             'sync_enabled'    => (int) !empty($input['sync_enabled']),
             'sync_batch_size' => max(0, (int) ($input['sync_batch_size'] ?? 0)),
+            'sync_itemtypes'  => !empty($itemtypes) ? implode(',', $itemtypes) : 'Computer',
         ];
 
         // Offboarding parked: its checkboxes are not rendered, so the POST
@@ -264,19 +285,43 @@ class PluginDefendersyncConfig extends CommonDBTM
                         <?= __('Enable the scheduled findings sync (cron)', 'defendersync') ?>
                     </label>
                     <div class="form-text text-muted">
-                        <?= __('When disabled, the nightly cron does nothing; the per-computer "Sync now" button keeps working.', 'defendersync') ?>
+                        <?= __('When disabled, the nightly cron does nothing; the per-item "Sync now" button keeps working.', 'defendersync') ?>
+                    </div>
+                </div>
+
+                <?php $syncItemtypes = array_map('trim', explode(',', $config['sync_itemtypes'])); ?>
+                <div class="mb-3">
+                    <label class="form-label"><?= __('Sync these itemtypes', 'defendersync') ?></label>
+                    <div class="form-check">
+                        <input type="checkbox" class="form-check-input dfs-check" name="sync_itemtype_computer"
+                               id="<?= $uid ?>_type_computer" value="1"
+                               <?= in_array('Computer', $syncItemtypes, true) ? 'checked' : '' ?>>
+                        <label class="form-check-label" for="<?= $uid ?>_type_computer">
+                            <?= __('Computers', 'defendersync') ?>
+                        </label>
+                    </div>
+                    <div class="form-check">
+                        <input type="checkbox" class="form-check-input dfs-check" name="sync_itemtype_networkequipment"
+                               id="<?= $uid ?>_type_netequip" value="1"
+                               <?= in_array('NetworkEquipment', $syncItemtypes, true) ? 'checked' : '' ?>>
+                        <label class="form-check-label" for="<?= $uid ?>_type_netequip">
+                            <?= __('Network equipment', 'defendersync') ?>
+                        </label>
+                    </div>
+                    <div class="form-text text-muted">
+                        <?= __('Network devices (routers, switches) only appear in Defender if Authenticated network scans (SNMP) are configured on your tenant — otherwise they will consistently show "no match".', 'defendersync') ?>
                     </div>
                 </div>
 
                 <div class="mb-3">
                     <label class="form-label" for="<?= $uid ?>_batch">
-                        <?= __('Computers per cron run (0 = all)', 'defendersync') ?>
+                        <?= __('Items per cron run (0 = all)', 'defendersync') ?>
                     </label>
                     <input type="number" min="0" class="form-control dfs-field" style="max-width:10rem"
                            name="sync_batch_size" id="<?= $uid ?>_batch"
                            value="<?= (int) $config['sync_batch_size'] ?>">
                     <div class="form-text text-muted">
-                        <?= __('With a batch size set, each run continues where the previous one stopped and wraps around after a full pass — polite on the API rate limits.', 'defendersync') ?>
+                        <?= __('With a batch size set, each run works through one itemtype at a time, continuing where the previous run stopped and moving to the next itemtype after a full pass — polite on the API rate limits.', 'defendersync') ?>
                     </div>
                 </div>
                 <?php if (PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED) : global $CFG_GLPI; ?>

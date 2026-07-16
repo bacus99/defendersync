@@ -2,26 +2,42 @@
 
 /**
  * Public read API for other plugins (impact360's Computer Dashboard, Impact Map,
- * Application Health board) to consume this computer's Defender exposure.
+ * Application Health board) to consume this item's Defender exposure.
  *
  * Mirrors the Lifecycle precedent: a small static provider read from the local
  * cache tables only — never calls the Defender API. Consumers guard with
  * class_exists('PluginDefendersyncExposure') (legacy class naming, no namespace).
  *
- * IMPORTANT contract: forComputer() returns
- *   - null  → the computer has NO Defender match (never synced / no machine).
+ * forComputer() is kept as a stable Computer-only signature for existing
+ * consumers; forItem() is the generalized entry point (Computer or
+ * NetworkEquipment — see PluginDefendersyncSync::SUPPORTED_ITEMTYPES).
+ *
+ * IMPORTANT contract: both return
+ *   - null  → the item has NO Defender match (never synced / no machine).
  *             This is distinct from a matched-but-clean host and MUST NOT be
  *             shown as "secure" — it's "unknown" (grey). (The ServiceNow
  *             unmatched-CI trap.)
- *   - array → the computer IS matched; counts may all be zero (genuinely clean).
+ *   - array → the item IS matched; counts may all be zero (genuinely clean).
  */
 class PluginDefendersyncExposure
 {
     /**
-     * Aggregated exposure for a GLPI computer.
+     * Aggregated exposure for a GLPI computer. Kept as a stable public
+     * signature for existing consumers (impact360) — delegates to forItem().
+     *
+     * @return array{risk_score:string,exposure_level:string,critical:int,high:int,medium:int,low:int,exploits:int,last_seen:?string,match_status:string}|null
+     */
+    public static function forComputer(int $computerId): ?array
+    {
+        return self::forItem('Computer', $computerId);
+    }
+
+    /**
+     * Aggregated exposure for any synced itemtype (Computer or
+     * NetworkEquipment — see PluginDefendersyncSync::SUPPORTED_ITEMTYPES).
      *
      * Return semantics (three distinct states — the ServiceNow unmatched-CI trap):
-     *   - null                          → the sync has NEVER assessed this computer
+     *   - null                          → the sync has NEVER assessed this item
      *   - ['match_status'=>'unmatched'] → checked (see the sync log/date), but no
      *                                     Defender machine matches the hostname
      *   - ['match_status'=>'matched'|'ambiguous'] → real exposure; counts may be
@@ -32,11 +48,11 @@ class PluginDefendersyncExposure
      *
      * @return array{risk_score:string,exposure_level:string,critical:int,high:int,medium:int,low:int,exploits:int,last_seen:?string,match_status:string}|null
      */
-    public static function forComputer(int $computerId): ?array
+    public static function forItem(string $itemtype, int $itemsId): ?array
     {
         global $DB;
 
-        if ($computerId <= 0 || !$DB->tableExists('glpi_plugin_defendersync_assets')) {
+        if ($itemsId <= 0 || !$DB->tableExists('glpi_plugin_defendersync_assets')) {
             return null;
         }
 
@@ -56,7 +72,7 @@ class PluginDefendersyncExposure
         $sawReal = false;
         foreach ($DB->request([
             'FROM'  => 'glpi_plugin_defendersync_assets',
-            'WHERE' => ['computers_id' => $computerId],
+            'WHERE' => ['itemtype' => $itemtype, 'items_id' => $itemsId],
         ]) as $a) {
             $sawRow = true;
 

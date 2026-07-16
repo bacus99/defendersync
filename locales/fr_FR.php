@@ -33,4 +33,21 @@ $lang['defendersync'] = [
         => 'Retirer (offboard) la machine correspondante de Defender lorsque ce modèle est appliqué',
     'Matches by hostname (FQDN domain stripped). Respects the global dry-run setting in Setup > General > DefenderSync.'
         => 'Correspondance par nom d\'hôte (domaine FQDN retiré). Respecte le mode simulation global dans Configuration > Général > DefenderSync.',
+    'Sensor health'                                   => 'État du capteur',
+    'Onboarding status'                               => 'Statut d\'intégration',
+    'Operating system'                                => 'Système d\'exploitation',
+    'Device value'                                    => 'Valeur de l\'appareil',
+    'Defender sensor status is "%s" — exposure and findings data below may be stale until it reports again.'
+        => 'L\'état du capteur Defender est « %s » — les données d\'exposition et de vulnérabilités ci-dessous peuvent être obsolètes tant qu\'il n\'aura pas signalé à nouveau.',
+    'Sync these itemtypes'                            => 'Synchroniser ces types d\'éléments',
+    'Computers'                                        => 'Ordinateurs',
+    'Network equipment'                                => 'Équipements réseau',
+    'Network devices (routers, switches) only appear in Defender if Authenticated network scans (SNMP) are configured on your tenant — otherwise they will consistently show "no match".'
+        => 'Les équipements réseau (routeurs, commutateurs) n\'apparaissent dans Defender que si les analyses réseau authentifiées (SNMP) sont configurées sur votre tenant — sinon ils afficheront systématiquement « aucune correspondance ».',
+    'Items per cron run (0 = all)'                    => 'Éléments par exécution du cron (0 = tous)',
+    'With a batch size set, each run works through one itemtype at a time, continuing where the previous run stopped and moving to the next itemtype after a full pass — polite on the API rate limits.'
+        => 'Avec une taille de lot définie, chaque exécution traite un type d\'élément à la fois, reprenant où l\'exécution précédente s\'est arrêtée et passant au type suivant après un passage complet — ménage les limites de débit de l\'API.',
+    'Affected items (%d)'                             => 'Éléments affectés (%d)',
+    'No item is currently linked to this vulnerability.'
+        => 'Aucun élément n\'est actuellement lié à cette vulnérabilité.',
 ];

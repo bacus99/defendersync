@@ -7,6 +7,13 @@
  * It runs as a GLPI automatic action via cronSync() and stores cached machine
  * and finding data locally so the Defender API is queried only from the cron
  * path.
+ *
+ * Multi-itemtype: Computer and NetworkEquipment are synced through the exact
+ * same Defender /api/machines schema — network devices discovered via
+ * Defender's authenticated SNMP scans are ordinary Machine entities, matched
+ * by hostname exactly like a computer. Printers are NOT supported here: they
+ * only appear via Microsoft Defender for IoT / Enterprise IoT, a separate
+ * product with its own API and license, out of scope for this client.
  */
 class PluginDefendersyncSync
 {
@@ -19,6 +26,17 @@ class PluginDefendersyncSync
      * Days a `remediated` finding is kept as history before the cron purges it.
      */
     const RETENTION_DAYS = 30;
+
+    /**
+     * Itemtypes the findings sync can target, mapped to their GLPI table.
+     * Both tables carry the standard `id`/`name`/`is_deleted` columns this
+     * sync relies on. Order here is the round-robin order used when batching
+     * (see enabledItemtypes()/nextItemtype()).
+     */
+    const SUPPORTED_ITEMTYPES = [
+        'Computer'         => 'glpi_computers',
+        'NetworkEquipment' => 'glpi_networkequipments',
+    ];
 
     /**
      * Per-run memo of Defender vuln id (CVE) → catalog row id (the catalog
@@ -51,7 +69,7 @@ class PluginDefendersyncSync
     }
 
     /**
-     * Sync all computers. Returns the number of computers processed.
+     * Sync every enabled itemtype. Returns the number of items processed.
      */
     public static function run(): int
     {
@@ -74,44 +92,147 @@ class PluginDefendersyncSync
             return 0;
         }
 
-        // Batching: with a batch size set, resume after the stored cursor and
-        // wrap around once a full pass over the fleet completes.
-        $batch  = (int) ($config['sync_batch_size'] ?? 0);
-        $cursor = ($batch > 0) ? (int) ($config['sync_cursor'] ?? 0) : 0;
-
-        $computers = self::getComputers($cursor, $batch);
-        if (empty($computers) && $cursor > 0) {
-            // End of the fleet reached on the previous run — wrap to the start.
-            $cursor    = 0;
-            $computers = self::getComputers(0, $batch);
-        }
-        if (empty($computers)) {
-            self::log('DefenderSync cron found no computers to sync.');
-            self::saveCursor(0);
+        $itemtypes = self::enabledItemtypes($config);
+        if (empty($itemtypes)) {
+            self::log('DefenderSync cron skipped: no itemtype enabled for sync.');
             return 0;
         }
 
+        // Batching: with a batch size set, only ONE itemtype is worked per run
+        // (whichever is "active"), resuming after the stored cursor and
+        // round-robining to the next configured itemtype once its fleet is
+        // fully covered. With no batch size, every enabled itemtype's full
+        // fleet is synced in this single run (pre-1.1.0 behavior, generalized).
+        $batch = (int) ($config['sync_batch_size'] ?? 0);
+
+        $work = [];
+        if ($batch <= 0) {
+            foreach ($itemtypes as $itemtype) {
+                $work[] = [$itemtype, self::getSyncableItems($itemtype, 0, 0)];
+            }
+        } else {
+            $active = in_array($config['sync_active_itemtype'], $itemtypes, true)
+                ? $config['sync_active_itemtype']
+                : $itemtypes[0];
+            $cursor = (int) ($config['sync_cursor'] ?? 0);
+
+            $items = self::getSyncableItems($active, $cursor, $batch);
+            if (empty($items) && $cursor > 0) {
+                // End of this itemtype's fleet reached on a previous run — wrap.
+                $cursor = 0;
+                $items  = self::getSyncableItems($active, 0, $batch);
+            }
+            $work[] = [$active, $items];
+        }
+
         self::$vulnCache = [];
+        $scanned   = 0;
         $processed = 0;
         $matched   = 0;
         $failed    = 0;
-        foreach ($computers as $computer) {
-            try {
-                $matched += self::syncComputer($DB, $api, $computer);
-                $processed++;
-            } catch (\Throwable $e) {
-                // Best-effort: one computer's API error must not abort the run.
-                $failed++;
-                self::log(sprintf(
-                    'Sync failed for computer %s (#%d): %s',
-                    trim((string) ($computer['name'] ?? '')) ?: '(unnamed)',
-                    (int) ($computer['id'] ?? 0),
-                    self::trimError($e->getMessage())
-                ));
+
+        foreach ($work as [$itemtype, $items]) {
+            foreach ($items as $item) {
+                $scanned++;
+                try {
+                    $matched += self::syncItem($DB, $api, $itemtype, $item);
+                    $processed++;
+                } catch (\Throwable $e) {
+                    // Best-effort: one item's API error must not abort the run.
+                    $failed++;
+                    self::log(sprintf(
+                        'Sync failed for %s %s (#%d): %s',
+                        $itemtype,
+                        trim((string) ($item['name'] ?? '')) ?: '(unnamed)',
+                        (int) ($item['id'] ?? 0),
+                        self::trimError($e->getMessage())
+                    ));
+                }
             }
         }
 
-        // ── Retention: purge remediated history older than RETENTION_DAYS ──
+        self::purgeRemediated($DB);
+
+        // Persist the batching cursor/active-itemtype; a no-op reset to the
+        // first enabled itemtype when batching is off.
+        if ($batch > 0) {
+            [$activeItemtype, $activeItems] = $work[0];
+            $passDone  = count($activeItems) < $batch;
+            $newCursor = $passDone ? 0 : (int) (end($activeItems)['id'] ?? 0);
+            $newActive = $passDone ? self::nextItemtype($itemtypes, $activeItemtype) : $activeItemtype;
+            self::saveCursor($newActive, $newCursor);
+
+            self::log(sprintf(
+                'Cron run finished (%s): %d item(s) scanned, %d matched a Defender machine, %d failed.%s',
+                $activeItemtype,
+                $scanned,
+                $matched,
+                $failed,
+                $passDone
+                    ? sprintf(' Batch of %d; full pass complete, next run continues with %s.', $batch, $newActive)
+                    : sprintf(' Batch of %d; next run resumes after #%d.', $batch, $newCursor)
+            ));
+        } else {
+            self::saveCursor($itemtypes[0], 0);
+            self::log(sprintf(
+                'Cron run finished: %d item(s) scanned across %s, %d matched a Defender machine, %d failed.',
+                $scanned,
+                implode(', ', $itemtypes),
+                $matched,
+                $failed
+            ));
+        }
+
+        return $processed;
+    }
+
+    /**
+     * Itemtypes enabled for sync (config `sync_itemtypes`, comma list),
+     * filtered to what this plugin actually supports. Falls back to
+     * ['Computer'] if the stored value is empty/invalid — never silently
+     * syncs zero itemtypes because of a bad config value.
+     *
+     * @return string[]
+     */
+    private static function enabledItemtypes(array $config): array
+    {
+        $configured = array_filter(array_map('trim', explode(',', (string) ($config['sync_itemtypes'] ?? ''))));
+        $supported  = array_keys(self::SUPPORTED_ITEMTYPES);
+
+        $enabled = array_values(array_intersect($supported, $configured));
+        return !empty($enabled) ? $enabled : ['Computer'];
+    }
+
+    /** Round-robin: the itemtype after $current in $itemtypes (wraps to the first). */
+    private static function nextItemtype(array $itemtypes, string $current): string
+    {
+        $pos = array_search($current, $itemtypes, true);
+        if ($pos === false) {
+            return $itemtypes[0];
+        }
+        return $itemtypes[($pos + 1) % count($itemtypes)];
+    }
+
+    /**
+     * Persist the batching cursor and which itemtype it refers to.
+     */
+    private static function saveCursor(string $itemtype, int $cursor): void
+    {
+        global $DB;
+
+        $DB->update('glpi_plugin_defendersync_configs', [
+            'sync_active_itemtype' => $itemtype,
+            'sync_cursor'          => $cursor,
+        ], ['id' => 1]);
+    }
+
+    /**
+     * Retention: purge remediated findings older than RETENTION_DAYS.
+     * Itemtype-agnostic — the vulnerabilities_items table already carries
+     * itemtype/items_id, so one delete covers every synced itemtype.
+     */
+    private static function purgeRemediated($DB): void
+    {
         $cutoff = date('Y-m-d H:i:s', time() - self::RETENTION_DAYS * DAY_TIMESTAMP);
         $DB->delete('glpi_plugin_defendersync_vulnerabilities_items', [
             'status' => 'remediated',
@@ -121,37 +242,6 @@ class PluginDefendersyncSync
         if ($purged > 0) {
             self::log(sprintf('Purged %d remediated finding(s) older than %d days.', $purged, self::RETENTION_DAYS));
         }
-
-        // Persist the cursor: mid-pass → last processed id; pass complete → 0.
-        $lastComputer = end($computers);
-        $newCursor    = ($batch > 0 && count($computers) === $batch)
-            ? (int) ($lastComputer['id'] ?? 0)
-            : 0;
-        self::saveCursor($newCursor);
-
-        self::log(sprintf(
-            'Cron run finished: %d computers scanned, %d matched a Defender machine, %d failed.%s',
-            count($computers),
-            $matched,
-            $failed,
-            $batch > 0
-                ? ($newCursor > 0
-                    ? sprintf(' Batch of %d; next run resumes after computer #%d.', $batch, $newCursor)
-                    : sprintf(' Batch of %d; full pass complete, next run restarts from the top.', $batch))
-                : ''
-        ));
-
-        return $processed;
-    }
-
-    /**
-     * Persist the batching cursor (last processed computers_id; 0 = pass done).
-     */
-    private static function saveCursor(int $cursor): void
-    {
-        global $DB;
-
-        $DB->update('glpi_plugin_defendersync_configs', ['sync_cursor' => $cursor], ['id' => 1]);
     }
 
     /**
@@ -165,35 +255,39 @@ class PluginDefendersyncSync
     }
 
     /**
-     * On-demand sync of a single computer (the "Sync now" button on the
-     * Computer › Defender Security tab). Same code path as the cron, scoped to
-     * one host. Returns the number of Defender machines matched/synced.
+     * On-demand sync of a single item (the "Sync now" button on the Defender
+     * Security tab). Same code path as the cron, scoped to one item. Returns
+     * the number of Defender machines matched/synced.
      *
-     * @throws RuntimeException when the plugin is unconfigured or the computer
-     *                          does not exist.
+     * @throws RuntimeException when the plugin is unconfigured, the itemtype
+     *                          isn't supported, or the item does not exist.
      */
-    public static function syncOne(int $computerId): int
+    public static function syncOne(string $itemtype, int $itemsId): int
     {
         global $DB;
+
+        if (!isset(self::SUPPORTED_ITEMTYPES[$itemtype])) {
+            throw new RuntimeException(sprintf(__('Unsupported itemtype: %s', 'defendersync'), $itemtype));
+        }
 
         $api = self::buildApi();
         if ($api === null) {
             throw new RuntimeException(__('DefenderSync is not configured', 'defendersync'));
         }
 
-        $computer = $DB->request([
+        $item = $DB->request([
             'SELECT' => ['id', 'name'],
-            'FROM'   => 'glpi_computers',
-            'WHERE'  => ['id' => $computerId],
+            'FROM'   => self::SUPPORTED_ITEMTYPES[$itemtype],
+            'WHERE'  => ['id' => $itemsId],
             'LIMIT'  => 1,
         ])->current();
 
-        if (!$computer) {
-            throw new RuntimeException(__('Computer not found', 'defendersync'));
+        if (!$item) {
+            throw new RuntimeException(__('Item not found', 'defendersync'));
         }
 
-        self::log('Manual sync requested for computer ' . ($computer['name'] ?? ('#' . $computerId)) . '.');
-        return self::syncComputer($DB, $api, $computer);
+        self::log(sprintf('Manual sync requested for %s %s.', $itemtype, $item['name'] ?? ('#' . $itemsId)));
+        return self::syncItem($DB, $api, $itemtype, $item);
     }
 
     /**
@@ -216,32 +310,47 @@ class PluginDefendersyncSync
     }
 
     /**
-     * Sync one computer. Returns the number of Defender machines matched/synced
-     * for it (0 when no machine matched the hostname).
+     * Sync one item (Computer or NetworkEquipment row). Returns the number of
+     * Defender machines matched/synced for it (0 when no machine matched the
+     * hostname).
      */
-    private static function syncComputer($DB, PluginDefendersyncDefenderapi $api, array $computer): int
+    private static function syncItem($DB, PluginDefendersyncDefenderapi $api, string $itemtype, array $item): int
     {
-        $computerId = (int) ($computer['id'] ?? 0);
-        $computerName = trim((string) ($computer['name'] ?? ''));
+        $itemsId   = (int) ($item['id'] ?? 0);
+        $itemName  = trim((string) ($item['name'] ?? ''));
 
-        if ($computerId <= 0 || $computerName === '') {
+        if ($itemsId <= 0 || $itemName === '') {
             return 0;
         }
 
-        $machineIds = $api->findMachineIdsByHostname($computerName);
+        // Switch stacks/clusters: GLPI inventories each physical unit as its
+        // own NetworkEquipment (own serial, own rack position — e.g.
+        // "CTN1-SW-01 - Switch 2 - 2"), but the stack presents ONE network
+        // identity, so Defender only ever sees the base hostname
+        // ("CTN1-SW-01"). Search on the base name; every stack member then
+        // resolves to the same machine and shares its exposure/findings.
+        $hostname = self::baseHostname($itemtype, $itemName);
+
+        $machineIds = $api->findMachineIdsByHostname($hostname);
         if (empty($machineIds)) {
-            self::log('No Defender machine found for computer ' . $computerName . '.');
+            self::log(sprintf(
+                'No Defender machine found for %s %s%s.',
+                $itemtype,
+                $itemName,
+                $hostname !== $itemName ? ' (searched hostname "' . $hostname . '")' : ''
+            ));
             // Record the miss so the UI can say "checked, no match" (with a
             // date) instead of being indistinguishable from "never synced".
-            self::markUnmatched($DB, $computerId);
+            self::markUnmatched($DB, $itemtype, $itemsId);
             return 0;
         }
 
         // Drop the unmatched placeholder and any machine rows whose Defender id
         // no longer matches (renamed host, stale match) in one shot.
         $DB->delete('glpi_plugin_defendersync_assets', [
-            'computers_id' => $computerId,
-            'NOT'          => ['defender_machine_id' => array_map('strval', $machineIds)],
+            'itemtype' => $itemtype,
+            'items_id' => $itemsId,
+            'NOT'      => ['defender_machine_id' => array_map('strval', $machineIds)],
         ]);
 
         // Multiple Defender machines for one hostname → flag every row ambiguous.
@@ -256,13 +365,13 @@ class PluginDefendersyncSync
             // Optional: needs Vulnerability.Read.All; null = lookup failed.
             $proofByCve = self::fetchEvidence($api, $machineId);
 
-            self::upsertAsset($DB, $computerId, $machineId, $machineData, $vulns, $matchStatus);
+            self::upsertAsset($DB, $itemtype, $itemsId, $machineId, $machineData, $vulns, $matchStatus);
 
             foreach ($vulns as $vuln) {
                 if (!is_array($vuln)) {
                     continue;
                 }
-                $itemId = self::upsertFinding($DB, $computerId, $vuln, $proofByCve);
+                $itemId = self::upsertFinding($DB, $itemtype, $itemsId, $vuln, $proofByCve);
                 if ($itemId > 0) {
                     $seenItems[$itemId] = true;
                 }
@@ -271,11 +380,12 @@ class PluginDefendersyncSync
 
         // Findings present on an earlier sync but absent now → remediated
         // (kept as history, never deleted).
-        self::sweepRemediated($DB, $computerId, array_keys($seenItems));
+        self::sweepRemediated($DB, $itemtype, $itemsId, array_keys($seenItems));
 
         self::log(sprintf(
-            'Synced computer %s: %d machine(s), %d finding(s).',
-            $computerName,
+            'Synced %s %s: %d machine(s), %d finding(s).',
+            $itemtype,
+            $itemName,
             count($machineIds),
             count($seenItems)
         ));
@@ -283,100 +393,125 @@ class PluginDefendersyncSync
         return count($machineIds);
     }
 
-    private static function upsertAsset($DB, int $computerId, string $machineId, array $machineData, array $vulns, string $matchStatus = 'matched'): int
+    private static function upsertAsset($DB, string $itemtype, int $itemsId, string $machineId, array $machineData, array $vulns, string $matchStatus = 'matched'): int
     {
         // Defender machine detail: riskScore and exposureLevel are enum strings
         // (None/Informational/Low/Medium/High); lastSeen is an ISO timestamp.
         // Severity counts are NOT on the machine object — derive them from the
-        // findings list.
+        // findings list. healthStatus/onboardingStatus/osPlatform/osVersion/
+        // deviceValue ("Device Status") are inline on the same payload, no
+        // extra API call.
         $riskScore     = self::extractText($machineData['riskScore'] ?? '');
         $exposureLevel = self::extractText($machineData['exposureLevel'] ?? '');
         $lastSeen      = self::extractDate($machineData['lastSeen'] ?? null);
+        $healthStatus  = self::extractText($machineData['healthStatus'] ?? '');
+        $onboarding    = self::extractText($machineData['onboardingStatus'] ?? '');
+        $osPlatform    = self::extractText($machineData['osPlatform'] ?? '');
+        $osVersion     = self::extractText($machineData['osVersion'] ?? '') ?: self::extractText($machineData['version'] ?? '');
+        $deviceValue   = self::extractText($machineData['deviceValue'] ?? '');
         $counts        = self::countBySeverity($vulns);
 
         $existing = $DB->request([
             'SELECT' => ['id'],
             'FROM'   => 'glpi_plugin_defendersync_assets',
-            'WHERE'  => ['computers_id' => $computerId, 'defender_machine_id' => $machineId],
+            'WHERE'  => ['itemtype' => $itemtype, 'items_id' => $itemsId, 'defender_machine_id' => $machineId],
             'LIMIT'  => 1,
         ])->current();
 
         if (!empty($existing['id'])) {
             $DB->update('glpi_plugin_defendersync_assets', [
-                'risk_score'     => mb_substr($riskScore, 0, 32),
-                'exposure_level' => mb_substr($exposureLevel, 0, 32),
-                'critical_count' => $counts['critical'],
-                'high_count'     => $counts['high'],
-                'medium_count'   => $counts['medium'],
-                'low_count'      => $counts['low'],
-                'exploits_count' => $counts['exploits'],
-                'last_seen'      => $lastSeen,
-                'match_status'   => $matchStatus,
+                'risk_score'           => mb_substr($riskScore, 0, 32),
+                'exposure_level'       => mb_substr($exposureLevel, 0, 32),
+                'critical_count'       => $counts['critical'],
+                'high_count'           => $counts['high'],
+                'medium_count'         => $counts['medium'],
+                'low_count'            => $counts['low'],
+                'exploits_count'       => $counts['exploits'],
+                'last_seen'            => $lastSeen,
+                'match_status'         => $matchStatus,
+                'sensor_health_status' => mb_substr($healthStatus, 0, 32),
+                'onboarding_status'    => mb_substr($onboarding, 0, 32),
+                'os_platform'          => mb_substr($osPlatform, 0, 64),
+                'os_version'           => mb_substr($osVersion, 0, 32),
+                'device_value'         => mb_substr($deviceValue, 0, 16),
             ], ['id' => (int) $existing['id']]);
             return (int) $existing['id'];
         }
 
         $insertId = $DB->insert('glpi_plugin_defendersync_assets', [
-            'computers_id'        => $computerId,
-            'defender_machine_id' => mb_substr($machineId, 0, 64),
-            'risk_score'          => mb_substr($riskScore, 0, 32),
-            'exposure_level'      => mb_substr($exposureLevel, 0, 32),
-            'critical_count'      => $counts['critical'],
-            'high_count'          => $counts['high'],
-            'medium_count'        => $counts['medium'],
-            'low_count'           => $counts['low'],
-            'exploits_count'      => $counts['exploits'],
-            'last_seen'           => $lastSeen,
-            'match_status'        => $matchStatus,
+            'itemtype'             => $itemtype,
+            'items_id'             => $itemsId,
+            'defender_machine_id'  => mb_substr($machineId, 0, 64),
+            'risk_score'           => mb_substr($riskScore, 0, 32),
+            'exposure_level'       => mb_substr($exposureLevel, 0, 32),
+            'critical_count'       => $counts['critical'],
+            'high_count'           => $counts['high'],
+            'medium_count'         => $counts['medium'],
+            'low_count'            => $counts['low'],
+            'exploits_count'       => $counts['exploits'],
+            'last_seen'            => $lastSeen,
+            'match_status'         => $matchStatus,
+            'sensor_health_status' => mb_substr($healthStatus, 0, 32),
+            'onboarding_status'    => mb_substr($onboarding, 0, 32),
+            'os_platform'          => mb_substr($osPlatform, 0, 64),
+            'os_version'           => mb_substr($osVersion, 0, 32),
+            'device_value'         => mb_substr($deviceValue, 0, 16),
         ]);
 
         return (int) $insertId;
     }
 
     /**
-     * Record an unmatched sync attempt: replace this computer's machine rows
+     * Record an unmatched sync attempt: replace this item's machine rows
      * with a single placeholder (defender_machine_id = '', match_status =
      * 'unmatched'). date_sync auto-updates, so the UI can show WHEN the miss
      * was last checked. Findings history rows are left untouched.
      */
-    private static function markUnmatched($DB, int $computerId): void
+    private static function markUnmatched($DB, string $itemtype, int $itemsId): void
     {
         $DB->delete('glpi_plugin_defendersync_assets', [
-            'computers_id' => $computerId,
-            'NOT'          => ['defender_machine_id' => ''],
+            'itemtype' => $itemtype,
+            'items_id' => $itemsId,
+            'NOT'      => ['defender_machine_id' => ''],
         ]);
 
         $existing = $DB->request([
             'SELECT' => ['id'],
             'FROM'   => 'glpi_plugin_defendersync_assets',
-            'WHERE'  => ['computers_id' => $computerId, 'defender_machine_id' => ''],
+            'WHERE'  => ['itemtype' => $itemtype, 'items_id' => $itemsId, 'defender_machine_id' => ''],
             'LIMIT'  => 1,
         ])->current();
 
         $zeros = [
-            'risk_score'     => '',
-            'exposure_level' => '',
-            'critical_count' => 0,
-            'high_count'     => 0,
-            'medium_count'   => 0,
-            'low_count'      => 0,
-            'exploits_count' => 0,
-            'last_seen'      => null,
-            'match_status'   => 'unmatched',
+            'risk_score'           => '',
+            'exposure_level'       => '',
+            'critical_count'       => 0,
+            'high_count'           => 0,
+            'medium_count'         => 0,
+            'low_count'            => 0,
+            'exploits_count'       => 0,
+            'last_seen'            => null,
+            'match_status'         => 'unmatched',
+            'sensor_health_status' => '',
+            'onboarding_status'    => '',
+            'os_platform'          => '',
+            'os_version'           => '',
+            'device_value'         => '',
         ];
 
         if (!empty($existing['id'])) {
             $DB->update('glpi_plugin_defendersync_assets', $zeros, ['id' => (int) $existing['id']]);
         } else {
             $DB->insert('glpi_plugin_defendersync_assets', $zeros + [
-                'computers_id'        => $computerId,
+                'itemtype'            => $itemtype,
+                'items_id'            => $itemsId,
                 'defender_machine_id' => '',
             ]);
         }
     }
 
     /**
-     * Upsert the "Vulnerable Item" (N-N row) for one finding on one computer.
+     * Upsert the "Vulnerable Item" (N-N row) for one finding on one item.
      * Returns the item row id (0 when the finding carries no vuln id).
      *
      * Reappearing findings flip back to `vulnerable` and refresh last_seen;
@@ -385,7 +520,7 @@ class PluginDefendersyncSync
      * @param array<string,string>|null $proofByCve CVE → evidence text; null
      *        when the evidence lookup failed (existing proof left unchanged).
      */
-    private static function upsertFinding($DB, int $computerId, array $vuln, ?array $proofByCve = null): int
+    private static function upsertFinding($DB, string $itemtype, int $itemsId, array $vuln, ?array $proofByCve = null): int
     {
         $vulnId = self::extractText($vuln['id'] ?? '');
         if ($vulnId === '') {
@@ -404,7 +539,8 @@ class PluginDefendersyncSync
             'FROM'   => 'glpi_plugin_defendersync_vulnerabilities_items',
             'WHERE'  => [
                 'plugin_defendersync_vulnerabilities_id' => $catalogId,
-                'computers_id'                           => $computerId,
+                'itemtype'                               => $itemtype,
+                'items_id'                               => $itemsId,
             ],
             'LIMIT'  => 1,
         ])->current();
@@ -424,7 +560,8 @@ class PluginDefendersyncSync
 
         return (int) $DB->insert('glpi_plugin_defendersync_vulnerabilities_items', [
             'plugin_defendersync_vulnerabilities_id' => $catalogId,
-            'computers_id'                           => $computerId,
+            'itemtype'                               => $itemtype,
+            'items_id'                               => $itemsId,
             'status'                                 => 'vulnerable',
             'proof'                                  => $proofByCve !== null ? ($proofByCve[strtoupper($vulnId)] ?? '') : '',
             'first_seen'                             => $now,
@@ -542,16 +679,17 @@ class PluginDefendersyncSync
     }
 
     /**
-     * Flip this computer's findings that were NOT seen in the current sync from
+     * Flip this item's findings that were NOT seen in the current sync from
      * `vulnerable` to `remediated`. History rows are never deleted.
      *
      * @param int[] $seenItemIds N-N row ids touched by this sync
      */
-    private static function sweepRemediated($DB, int $computerId, array $seenItemIds): void
+    private static function sweepRemediated($DB, string $itemtype, int $itemsId, array $seenItemIds): void
     {
         $where = [
-            'computers_id' => $computerId,
-            'status'       => 'vulnerable',
+            'itemtype' => $itemtype,
+            'items_id' => $itemsId,
+            'status'   => 'vulnerable',
         ];
         if (!empty($seenItemIds)) {
             $where['NOT'] = ['id' => array_map('intval', $seenItemIds)];
@@ -616,18 +754,24 @@ class PluginDefendersyncSync
     }
 
     /**
-     * Computers to sync, id-ordered so the batching cursor is stable.
+     * Items of the given itemtype to sync, id-ordered so the batching cursor
+     * is stable.
      *
-     * @param int $afterId Only computers with id > this (batching cursor).
-     * @param int $limit   Max computers to return (0 = no limit).
+     * @param string $itemtype One of self::SUPPORTED_ITEMTYPES.
+     * @param int    $afterId  Only items with id > this (batching cursor).
+     * @param int    $limit    Max items to return (0 = no limit).
      */
-    private static function getComputers(int $afterId = 0, int $limit = 0): array
+    private static function getSyncableItems(string $itemtype, int $afterId = 0, int $limit = 0): array
     {
         global $DB;
 
+        if (!isset(self::SUPPORTED_ITEMTYPES[$itemtype])) {
+            return [];
+        }
+
         $criteria = [
             'SELECT' => ['id', 'name'],
-            'FROM'   => 'glpi_computers',
+            'FROM'   => self::SUPPORTED_ITEMTYPES[$itemtype],
             'WHERE'  => [
                 'is_deleted' => 0,
                 ['id' => ['>', $afterId]],
@@ -638,12 +782,34 @@ class PluginDefendersyncSync
             $criteria['LIMIT'] = $limit;
         }
 
-        $computers = [];
+        $items = [];
         foreach ($DB->request($criteria) as $row) {
-            $computers[] = $row;
+            $items[] = $row;
         }
 
-        return $computers;
+        return $items;
+    }
+
+    /**
+     * Base network hostname to search Defender for, given a GLPI item name.
+     *
+     * NetworkEquipment-only: switch stacks/clusters are inventoried in GLPI as
+     * one row per physical unit (own serial, own position — e.g.
+     * "CTN1-SW-01 - Switch 2 - 2"), but the stack has a SINGLE network
+     * identity, so Defender only ever reports the base hostname
+     * ("CTN1-SW-01"). Strips a trailing " - Switch ..." suffix; names without
+     * that pattern (including all Computers) pass through unchanged.
+     */
+    private static function baseHostname(string $itemtype, string $name): string
+    {
+        if ($itemtype !== 'NetworkEquipment') {
+            return $name;
+        }
+
+        $stripped = preg_replace('/\s*-\s*Switch\b.*$/i', '', $name);
+        $stripped = $stripped !== null ? trim($stripped) : '';
+
+        return $stripped !== '' ? $stripped : $name;
     }
 
     private static function extractText($value): string

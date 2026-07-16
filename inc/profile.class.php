@@ -40,7 +40,7 @@ class PluginDefendersyncProfile extends CommonDBTM
         return [
             [
                 'itemtype' => 'PluginDefendersyncSecurity',
-                'label'    => __('Security findings (Computer tab)', 'defendersync'),
+                'label'    => __('Security findings (Computer / Network equipment tab)', 'defendersync'),
                 'field'    => self::RIGHT_SECURITY,
                 'rights'   => [
                     READ => __('Read'),

@@ -12,7 +12,7 @@
 
 use Glpi\Plugin\Hooks;
 
-define('PLUGIN_DEFENDERSYNC_VERSION',          '1.0.1');
+define('PLUGIN_DEFENDERSYNC_VERSION',          '1.1.0');
 define('PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION', '11.0.0');
 define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.0.99');
 
@@ -36,9 +36,13 @@ function plugin_init_defendersync(): void
     // Tab on Setup > General (Config item) — Defender API connection settings.
     Plugin::registerClass('PluginDefendersyncConfig', ['addtabon' => ['Config']]);
 
-    // "Defender Security" tab on the Computer form — view of the Defender
-    // findings cached by the sync. Gated by the plugin's own READ right.
-    Plugin::registerClass('PluginDefendersyncSecurity', ['addtabon' => ['Computer']]);
+    // "Defender Security" tab — view of the Defender findings cached by the
+    // sync. Registered on every itemtype the sync supports (see
+    // PluginDefendersyncSync::SUPPORTED_ITEMTYPES); gated by the plugin's own
+    // READ right.
+    Plugin::registerClass('PluginDefendersyncSecurity', [
+        'addtabon' => array_keys(PluginDefendersyncSync::SUPPORTED_ITEMTYPES),
+    ]);
 
     // "DefenderSync" tab on Profiles — grant the read-only findings right without
     // handing out the catch-all `config` right.

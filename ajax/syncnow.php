@@ -1,9 +1,10 @@
 <?php
 
 /**
- * DefenderSync — on-demand sync of ONE computer from the Computer › Defender
- * Security tab ("Sync now" button). Called via fetch() with FormData +
- * _glpi_csrf_token; CSRF is validated by CheckCsrfListener before this runs.
+ * DefenderSync — on-demand sync of ONE item (Computer or NetworkEquipment)
+ * from its Defender Security tab ("Sync now" button). Called via fetch()
+ * with FormData + _glpi_csrf_token; CSRF is validated by CheckCsrfListener
+ * before this runs.
  *
  * This deliberately calls the Defender API — it is an explicit, user-driven
  * refresh of the local cache, not a page render.
@@ -28,8 +29,11 @@ if (!$plugin->isInstalled('defendersync') || !$plugin->isActivated('defendersync
     exit;
 }
 
-$computerId = (int) ($_POST['computers_id'] ?? 0);
-if ($_SERVER['REQUEST_METHOD'] !== 'POST' || $computerId <= 0) {
+$itemtype = (string) ($_POST['itemtype'] ?? '');
+$itemsId  = (int) ($_POST['items_id'] ?? 0);
+if ($_SERVER['REQUEST_METHOD'] !== 'POST'
+    || $itemsId <= 0
+    || !isset(PluginDefendersyncSync::SUPPORTED_ITEMTYPES[$itemtype])) {
     http_response_code(400);
     echo json_encode(['ok' => false, 'error' => 'Bad request']);
     exit;
@@ -41,7 +45,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST' || $computerId <= 0) {
 @set_time_limit(300);
 
 try {
-    $matched = PluginDefendersyncSync::syncOne($computerId);
+    $matched = PluginDefendersyncSync::syncOne($itemtype, $itemsId);
     echo json_encode(['ok' => true, 'matched' => $matched]);
 } catch (Throwable $e) {
     http_response_code(500);

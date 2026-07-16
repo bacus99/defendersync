@@ -16,7 +16,11 @@ DefenderSync keeps **Microsoft Defender for Endpoint** in sync with the GLPI CMD
 - Resolves GLPI computer → Defender machine **by hostname** (`$filter=startswith(computerDnsName,...)` + client-side short-name match, FQDN domain stripped), then calls `POST /api/machines/{id}/offboard`. **The Defender API has no machine delete — offboard is the destructive analogue.**
 - **Best-effort:** API errors are logged, never block the GLPI operation. Gates in order: dry-run → **review/approval queue** (default on) → offboard.
 
-**B. Findings sync (cron-driven).** A daily `CronTask` (`PluginDefendersyncSync::Sync`, registered in `hook.php`, dispatched as `cronSync()`) pulls per-computer machine metadata (`GET /api/machines/{id}`: riskScore, exposureLevel, lastSeen — enum strings, not numbers) and findings (`GET /api/machines/{id}/vulnerabilities` — **full CVE detail inline**, no per-vuln enrichment calls), caching them locally so page renders never call the API. Pagination follows `@odata.nextLink`.
+**B. Findings sync (cron-driven).** A daily `CronTask` (`PluginDefendersyncSync::Sync`, registered in `hook.php`, dispatched as `cronSync()`) pulls per-item machine metadata (`GET /api/machines/{id}`: riskScore, exposureLevel, lastSeen — enum strings, not numbers) and findings (`GET /api/machines/{id}/vulnerabilities` — **full CVE detail inline**, no per-vuln enrichment calls), caching them locally so page renders never call the API. Pagination follows `@odata.nextLink`.
+
+**Multi-itemtype (since 1.1.0).** The findings sync (B only — offboarding stays Computer-only) targets every itemtype in `PluginDefendersyncSync::SUPPORTED_ITEMTYPES` (`Computer`, `NetworkEquipment`), configurable via checkboxes on the config form (`sync_itemtypes`, comma list). Network devices (routers/switches) discovered through Defender's **authenticated SNMP network scans** are ordinary Machine entities on the identical `/api/machines` schema, matched by hostname exactly like a computer — `defenderapi.class.php` needed no changes. **Printers are NOT supported**: Defender for Endpoint's own API doesn't track them; they only appear via Microsoft Defender for IoT / Enterprise IoT, a separate product/license/API — out of scope. When batching (`sync_batch_size` > 0), one itemtype is worked per cron run, round-robining to the next enabled itemtype once a full pass completes (`sync_active_itemtype` tracks which).
+
+**Switch stacks/clusters.** GLPI inventories each physical unit of a stack as its own NetworkEquipment (own serial, own rack position — e.g. `CTN1-SW-01 - Switch 2 - 2`), but the stack has one network identity, so Defender only ever reports the base hostname (`CTN1-SW-01`). `PluginDefendersyncSync::baseHostname()` strips a trailing `- Switch ...` suffix (NetworkEquipment only) before the hostname search, so every stack member resolves to the same machine and shares its exposure/findings — by design, not a bug, since a vuln in the stack's management plane really does expose every member.
 
 ## Differences vs NexposeSync (gotchas when porting fixes across)
 
@@ -39,10 +43,10 @@ defendersync/
 │   ├── computerlistener.class.php  recycle/purge listeners, offboarding orchestration
 │   ├── modelconfig.class.php    per-uninstall-model toggle (storage + form injection)
 │   ├── review.class.php         approval queue for offboardings (add/list/approve/reject)
-│   ├── sync.class.php           cron findings sync (machines + findings cache)
-│   ├── security.class.php       Computer › Defender Security tab (findings view)
-│   ├── vulnerability.class.php  global vulnerability list itemtype + reverse view
-│   ├── exposure.class.php       pull API for other plugins (impact360 card)
+│   ├── sync.class.php           cron findings sync (machines + findings cache); SUPPORTED_ITEMTYPES registry
+│   ├── security.class.php       Defender Security tab (findings view), on Computer + NetworkEquipment
+│   ├── vulnerability.class.php  global vulnerability list itemtype + reverse view (affected items, any itemtype)
+│   ├── exposure.class.php       pull API for other plugins (impact360 card); forComputer() wraps forItem()
 │   ├── profile.class.php        2 plugin rights + Profile-form rights matrix
 │   └── defenderapi.class.php    Defender for Endpoint API client (OAuth2, OData paging)
 ├── ajax/
@@ -50,28 +54,28 @@ defendersync/
 │   ├── savemodel.php            save per-model toggle (immediate, not via model Save)
 │   ├── validate.php             test connection without saving
 │   ├── review.php               approve/reject a pending offboarding
-│   └── syncnow.php              on-demand single-computer sync (Security tab button)
+│   └── syncnow.php              on-demand single-item sync (Security tab button; itemtype + items_id)
 ├── front/
 │   ├── config.form.php          config form redirect
 │   ├── vulnerability.php        vulnerability search list (menu: Assets)
-│   └── vulnerability.form.php   one vulnerability + affected computers
+│   └── vulnerability.form.php   one vulnerability + affected items
 └── locales/
 ```
 
 Tables (6):
-- `glpi_plugin_defendersync_configs` — singleton row: api_url, tenant_id, client_id, client_secret (GLPIKey-encrypted), ssl_verify, dry_run, review_queue_enabled, sync_enabled, sync_batch_size (0 = all), sync_cursor (batching resume point, 0 = pass done).
+- `glpi_plugin_defendersync_configs` — singleton row: api_url, tenant_id, client_id, client_secret (GLPIKey-encrypted), ssl_verify, dry_run, review_queue_enabled, sync_enabled, sync_batch_size (0 = all), sync_cursor (batching resume point, 0 = pass done), sync_itemtypes (comma list, e.g. `Computer,NetworkEquipment`), sync_active_itemtype (which itemtype sync_cursor currently refers to when batching).
 - `glpi_plugin_defendersync_models` — per-uninstall-model `enabled` flag.
 - `glpi_plugin_defendersync_reviews` — pending-approval queue (computer_name, context, status, machine_ids).
-- `glpi_plugin_defendersync_assets` — synced machine headline cache (risk_score/exposure_level strings, critical/high/medium/low/exploits counts, last_seen, match_status `matched`/`unmatched`/`ambiguous`; an unmatched check is a placeholder row with defender_machine_id = '').
+- `glpi_plugin_defendersync_assets` — synced machine headline cache, keyed by **(itemtype, items_id)** not just Computer (risk_score/exposure_level strings, critical/high/medium/low/exploits counts, last_seen, match_status `matched`/`unmatched`/`ambiguous`, Device Status fields `sensor_health_status`/`onboarding_status`/`os_platform`/`os_version`/`device_value`; an unmatched check is a placeholder row with defender_machine_id = '').
 - `glpi_plugin_defendersync_vulnerabilities` — vulnerability catalog, one row per CVE, **persisted across syncs**: cve, title, severity, cvss, exploitable (publicExploit), published, description.
-- `glpi_plugin_defendersync_vulnerabilities_items` — N-N "Vulnerable Item" (unique vuln×computer): status `vulnerable`/`remediated` (flipped, kept as history; cron purges remediated rows after 30 days — `RETENTION_DAYS`), proof (installed software triggering the CVE + fixing KB, capped), first_seen/last_seen.
+- `glpi_plugin_defendersync_vulnerabilities_items` — N-N "Vulnerable Item", keyed by **(itemtype, items_id)** (unique vuln×item): status `vulnerable`/`remediated` (flipped, kept as history; cron purges remediated rows after 30 days — `RETENTION_DAYS`), proof (installed software triggering the CVE + fixing KB, capped), first_seen/last_seen.
 
 ## Points specific to this project
 
 - **Destructive external side effect.** Every code path that reaches `POST /api/machines/{id}/offboard` must stay behind its gate (per-model toggle or global config) and respect `dry_run`. When touching the listeners, re-verify both gates.
 - **Recycle ≠ purge.** The uninstall plugin recycles by `update()`, not `purge()` — that's why the `plugin_uninstall_before` hook exists here; `PRE_ITEM_PURGE` alone misses recycles (lesson inherited from nexposesync 1.1.0).
 - **Secrets:** the client secret is stored encrypted at rest via `GLPIKey` in the configs table. Never write it to the log; never echo it back into forms in clear.
-- **Logging:** operations go to `GLPI_LOG_DIR/defendersync.log` (computer names, match results, offboardings, errors).
+- **Logging:** operations go to `GLPI_LOG_DIR/defendersync.log` (item names, match results, offboardings, errors).
 - **Soft dependency** on `pluginsGLPI/uninstall` — the plugin must keep working (purge path only) when the uninstall plugin is absent.
 - **No local PHP** on the dev machine; `php -l` runs on the GLPI server / CI. Use PowerShell (the Bash tool fails here).
 

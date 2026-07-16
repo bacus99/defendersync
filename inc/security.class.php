@@ -1,13 +1,14 @@
 <?php
 
 /**
- * Computer › Defender Security tab — a view of the Defender findings that the
- * cron sync cached locally for this computer.
+ * Defender Security tab — a view of the Defender findings that the cron sync
+ * cached locally for this item. Shown on every itemtype the sync supports
+ * (PluginDefendersyncSync::SUPPORTED_ITEMTYPES — Computer and
+ * NetworkEquipment), registered in setup.php via:
+ *   Plugin::registerClass('PluginDefendersyncSecurity', ['addtabon' => [...]]);
  *
  * Reads only the local cache tables (glpi_plugin_defendersync_assets /
  * _vulnerabilities*); it never calls the Defender API from a page render.
- * Registered in setup.php via:
- *   Plugin::registerClass('PluginDefendersyncSecurity', ['addtabon' => ['Computer']]);
  *
  * Gated by the plugin's own READ right (PluginDefendersyncProfile::RIGHT_SECURITY).
  */
@@ -27,12 +28,12 @@ class PluginDefendersyncSecurity extends CommonGLPI
     }
 
     // ------------------------------------------------------------------
-    // Tab registration (Computer form)
+    // Tab registration (Computer / NetworkEquipment forms)
     // ------------------------------------------------------------------
 
     public function getTabNameForItem(CommonGLPI $item, $withtemplate = 0)
     {
-        if (!($item instanceof Computer) || $item->isNewItem()) {
+        if (!isset(PluginDefendersyncSync::SUPPORTED_ITEMTYPES[$item->getType()]) || $item->isNewItem()) {
             return '';
         }
         if (!Session::haveRight(self::$rightname, READ)) {
@@ -40,7 +41,7 @@ class PluginDefendersyncSecurity extends CommonGLPI
         }
 
         // Show the finding count as the tab badge.
-        $count = self::countFindings((int) $item->getID());
+        $count = self::countFindings($item->getType(), (int) $item->getID());
 
         return self::createTabEntry(
             __('Defender Security', 'defendersync'),
@@ -52,14 +53,14 @@ class PluginDefendersyncSecurity extends CommonGLPI
 
     public static function displayTabContentForItem(CommonGLPI $item, $tabnum = 1, $withtemplate = 0): bool
     {
-        if (!($item instanceof Computer) || $item->isNewItem()) {
+        if (!isset(PluginDefendersyncSync::SUPPORTED_ITEMTYPES[$item->getType()]) || $item->isNewItem()) {
             return false;
         }
         if (!Session::haveRight(self::$rightname, READ)) {
             return false;
         }
 
-        self::render((int) $item->getID());
+        self::render($item->getType(), (int) $item->getID());
         return true;
     }
 
@@ -67,10 +68,10 @@ class PluginDefendersyncSecurity extends CommonGLPI
     // Rendering
     // ------------------------------------------------------------------
 
-    private static function render(int $computerId): void
+    private static function render(string $itemtype, int $itemsId): void
     {
-        $assets   = self::fetchAssets($computerId);
-        $findings = self::fetchFindings($computerId);
+        $assets   = self::fetchAssets($itemtype, $itemsId);
+        $findings = self::fetchFindings($itemtype, $itemsId);
 
         // Placeholder row (defender_machine_id = '') = "checked, no Defender
         // match"; real rows carry the actual exposure.
@@ -91,14 +92,14 @@ class PluginDefendersyncSecurity extends CommonGLPI
 
         // "Sync now" — explicit on-demand refresh from the Defender API.
         echo '<div class="d-flex justify-content-end mb-2">';
-        echo self::syncNowButton($computerId);
+        echo self::syncNowButton($itemtype, $itemsId);
         echo '</div>';
 
         // ── Never synced ────────────────────────────────────────────────────
         if (empty($assets)) {
             echo '<div class="alert alert-secondary d-flex align-items-center" role="alert">';
             echo '<i class="ti ti-shield-off me-2" style="font-size:1.5rem"></i>';
-            echo '<div>' . __('This computer has not been assessed by the Defender sync yet.', 'defendersync')
+            echo '<div>' . __('This item has not been assessed by the Defender sync yet.', 'defendersync')
                 . '<div class="small text-muted">'
                 . __('The daily sync will pick it up, or use Sync now to query the Defender API immediately.', 'defendersync')
                 . '</div></div>';
@@ -112,7 +113,7 @@ class PluginDefendersyncSecurity extends CommonGLPI
             $checked = trim((string) ($placeholder['date_sync'] ?? ''));
             echo '<div class="alert alert-warning d-flex align-items-center" role="alert">';
             echo '<i class="ti ti-zoom-question me-2" style="font-size:1.5rem"></i>';
-            echo '<div>' . __('No Defender machine matches this computer\'s hostname.', 'defendersync')
+            echo '<div>' . __('No Defender machine matches this item\'s hostname.', 'defendersync')
                 . '<div class="small text-muted">'
                 . ($checked !== ''
                     ? sprintf(__('Last checked: %s.', 'defendersync'), Html::convDateTime($checked)) . ' '
@@ -165,6 +166,9 @@ class PluginDefendersyncSecurity extends CommonGLPI
         echo '<div class="ms-auto text-end">' . self::freshness($summary['last_seen']) . '</div>';
         echo '</div>'; // card-body
         echo '</div>'; // card
+
+        // ── Device status (sensor health, onboarding, OS, device value) ────
+        self::renderDeviceStatus($summary);
 
         // ── Ambiguous match warning ────────────────────────────────────────
         $ambiguous = array_filter($real, static function ($a): bool {
@@ -299,18 +303,18 @@ class PluginDefendersyncSecurity extends CommonGLPI
     // ------------------------------------------------------------------
 
     /** @return array<int,array<string,mixed>> */
-    private static function fetchAssets(int $computerId): array
+    private static function fetchAssets(string $itemtype, int $itemsId): array
     {
         global $DB;
 
-        if ($computerId <= 0 || !$DB->tableExists('glpi_plugin_defendersync_assets')) {
+        if ($itemsId <= 0 || !$DB->tableExists('glpi_plugin_defendersync_assets')) {
             return [];
         }
 
         $rows = [];
         foreach ($DB->request([
             'FROM'  => 'glpi_plugin_defendersync_assets',
-            'WHERE' => ['computers_id' => $computerId],
+            'WHERE' => ['itemtype' => $itemtype, 'items_id' => $itemsId],
         ]) as $row) {
             $rows[] = $row;
         }
@@ -318,15 +322,15 @@ class PluginDefendersyncSecurity extends CommonGLPI
     }
 
     /**
-     * Findings for a computer: N-N rows joined to the vulnerability catalog.
+     * Findings for an item: N-N rows joined to the vulnerability catalog.
      *
      * @return array<int,array<string,mixed>>
      */
-    private static function fetchFindings(int $computerId): array
+    private static function fetchFindings(string $itemtype, int $itemsId): array
     {
         global $DB;
 
-        if ($computerId <= 0
+        if ($itemsId <= 0
             || !$DB->tableExists('glpi_plugin_defendersync_vulnerabilities_items')
             || !$DB->tableExists('glpi_plugin_defendersync_vulnerabilities')) {
             return [];
@@ -346,7 +350,7 @@ class PluginDefendersyncSecurity extends CommonGLPI
                     'ON' => ['v' => 'id', 'i' => 'plugin_defendersync_vulnerabilities_id'],
                 ],
             ],
-            'WHERE' => ['i.computers_id' => $computerId],
+            'WHERE' => ['i.itemtype' => $itemtype, 'i.items_id' => $itemsId],
         ]) as $row) {
             $rows[] = $row;
         }
@@ -357,18 +361,18 @@ class PluginDefendersyncSecurity extends CommonGLPI
      * Tab badge: count of currently-vulnerable findings (remediated history
      * rows are kept but don't inflate the badge).
      */
-    private static function countFindings(int $computerId): int
+    private static function countFindings(string $itemtype, int $itemsId): int
     {
         global $DB;
 
-        if ($computerId <= 0 || !$DB->tableExists('glpi_plugin_defendersync_vulnerabilities_items')) {
+        if ($itemsId <= 0 || !$DB->tableExists('glpi_plugin_defendersync_vulnerabilities_items')) {
             return 0;
         }
 
         $row = $DB->request([
             'COUNT' => 'cpt',
             'FROM'  => 'glpi_plugin_defendersync_vulnerabilities_items',
-            'WHERE' => ['computers_id' => $computerId, 'status' => 'vulnerable'],
+            'WHERE' => ['itemtype' => $itemtype, 'items_id' => $itemsId, 'status' => 'vulnerable'],
         ])->current();
 
         return (int) ($row['cpt'] ?? 0);
@@ -385,14 +389,19 @@ class PluginDefendersyncSecurity extends CommonGLPI
     private static function summarize(array $assets): array
     {
         $summary = [
-            'critical'       => 0,
-            'high'           => 0,
-            'medium'         => 0,
-            'low'            => 0,
-            'exploits'       => 0,
-            'risk_score'     => '',
-            'exposure_level' => '',
-            'last_seen'      => null,
+            'critical'             => 0,
+            'high'                 => 0,
+            'medium'               => 0,
+            'low'                  => 0,
+            'exploits'             => 0,
+            'risk_score'           => '',
+            'exposure_level'       => '',
+            'last_seen'            => null,
+            'sensor_health_status' => '',
+            'onboarding_status'    => '',
+            'os_platform'          => '',
+            'os_version'           => '',
+            'device_value'         => '',
         ];
 
         foreach ($assets as $a) {
@@ -409,6 +418,24 @@ class PluginDefendersyncSecurity extends CommonGLPI
                 $summary['exposure_level'],
                 trim((string) ($a['exposure_level'] ?? ''))
             );
+            $summary['sensor_health_status'] = self::worstHealth(
+                $summary['sensor_health_status'],
+                trim((string) ($a['sensor_health_status'] ?? ''))
+            );
+            $summary['onboarding_status'] = self::worstOnboarding(
+                $summary['onboarding_status'],
+                trim((string) ($a['onboarding_status'] ?? ''))
+            );
+            // Descriptive attributes (not a severity ranking) — first non-empty wins.
+            if ($summary['os_platform'] === '') {
+                $summary['os_platform'] = trim((string) ($a['os_platform'] ?? ''));
+            }
+            if ($summary['os_version'] === '') {
+                $summary['os_version'] = trim((string) ($a['os_version'] ?? ''));
+            }
+            if ($summary['device_value'] === '') {
+                $summary['device_value'] = trim((string) ($a['device_value'] ?? ''));
+            }
 
             $seen = $a['last_seen'] ?? null;
             if (!empty($seen) && ($summary['last_seen'] === null || $seen > $summary['last_seen'])) {
@@ -422,6 +449,54 @@ class PluginDefendersyncSecurity extends CommonGLPI
     }
 
     /**
+     * Keep the worse of two Defender sensor healthStatus values — a stopped/
+     * impaired sensor means findings for that machine may be stale, which is
+     * the whole point of surfacing this.
+     */
+    private static function worstHealth(string $current, string $candidate): string
+    {
+        $rank = [
+            'active'                              => 0,
+            'unknown'                              => 1,
+            'impairedcommunication'                => 2,
+            'nosensordataimpairedcommunication'     => 3,
+            'nosensordata'                         => 4,
+            'inactive'                             => 5,
+        ];
+        $rc = $rank[strtolower($current)] ?? -1;
+        $rn = $rank[strtolower($candidate)] ?? -1;
+        return $rn > $rc ? $candidate : $current;
+    }
+
+    /**
+     * Keep the worse of two Defender onboardingStatus values.
+     */
+    private static function worstOnboarding(string $current, string $candidate): string
+    {
+        $rank = [
+            'onboarded'           => 0,
+            'canbeonboarded'      => 1,
+            'insufficientinfo'    => 2,
+            'unsupported'         => 3,
+        ];
+        $rc = $rank[strtolower($current)] ?? -1;
+        $rn = $rank[strtolower($candidate)] ?? -1;
+        return $rn > $rc ? $candidate : $current;
+    }
+
+    /**
+     * True when the sensor health status indicates the machine has stopped
+     * (or is struggling to) report to Defender — the cached exposure data for
+     * it may be stale.
+     */
+    private static function isHealthDegraded(string $healthStatus): bool
+    {
+        return in_array(strtolower($healthStatus), [
+            'inactive', 'nosensordata', 'nosensordataimpairedcommunication', 'impairedcommunication',
+        ], true);
+    }
+
+    /**
      * Keep the worse of two Defender enum strings
      * (None < Informational < Low < Medium < High).
      */
@@ -431,6 +506,92 @@ class PluginDefendersyncSecurity extends CommonGLPI
         $rc = $rank[strtolower($current)] ?? -1;
         $rn = $rank[strtolower($candidate)] ?? -1;
         return $rn > $rc ? $candidate : $current;
+    }
+
+    /**
+     * Device Status card: sensor health, onboarding status, OS, device value.
+     * A degraded/inactive sensor gets its own warning — the cached exposure
+     * data above may be stale for as long as the sensor isn't reporting.
+     *
+     * @param array<string,mixed> $summary
+     */
+    private static function renderDeviceStatus(array $summary): void
+    {
+        $health     = trim((string) $summary['sensor_health_status']);
+        $onboarding = trim((string) $summary['onboarding_status']);
+        $osPlatform = trim((string) $summary['os_platform']);
+        $osVersion  = trim((string) $summary['os_version']);
+        $deviceVal  = trim((string) $summary['device_value']);
+
+        if ($health === '' && $onboarding === '' && $osPlatform === '' && $deviceVal === '') {
+            return;
+        }
+
+        if ($health !== '' && self::isHealthDegraded($health)) {
+            echo '<div class="alert alert-warning py-2 mb-2">';
+            echo '<i class="ti ti-plug-connected-x me-1"></i>';
+            echo sprintf(
+                __('Defender sensor status is "%s" — exposure and findings data below may be stale until it reports again.', 'defendersync'),
+                htmlspecialchars(self::healthLabel($health))
+            );
+            echo '</div>';
+        }
+
+        echo '<div class="card mb-3">';
+        echo '<div class="card-body py-2 d-flex align-items-center flex-wrap gap-4">';
+
+        if ($health !== '') {
+            echo self::statTile(__('Sensor health', 'defendersync'), self::healthLabel($health), self::healthColor($health));
+        }
+        if ($onboarding !== '') {
+            echo self::statTile(__('Onboarding status', 'defendersync'), self::onboardingLabel($onboarding), self::onboardingColor($onboarding));
+        }
+        if ($osPlatform !== '' || $osVersion !== '') {
+            echo self::statTile(__('Operating system', 'defendersync'), trim($osPlatform . ' ' . $osVersion), '#495057');
+        }
+        if ($deviceVal !== '') {
+            echo self::statTile(__('Device value', 'defendersync'), $deviceVal, '#495057');
+        }
+
+        echo '</div>'; // card-body
+        echo '</div>'; // card
+    }
+
+    private static function statTile(string $label, string $value, string $color): string
+    {
+        return '<div class="text-center">'
+            . '<div class="h5 mb-0" style="color:' . $color . '">' . htmlspecialchars($value) . '</div>'
+            . '<div class="text-muted small text-uppercase">' . htmlspecialchars($label) . '</div>'
+            . '</div>';
+    }
+
+    /** Humanize Defender's PascalCase healthStatus enum, e.g. "NoSensorData" → "No sensor data". */
+    private static function healthLabel(string $status): string
+    {
+        return self::humanizeEnum($status);
+    }
+
+    private static function healthColor(string $status): string
+    {
+        return self::isHealthDegraded($status) ? '#d63939' : (strtolower($status) === 'active' ? '#2fb344' : '#6c757d');
+    }
+
+    /** Humanize Defender's PascalCase onboardingStatus enum. */
+    private static function onboardingLabel(string $status): string
+    {
+        return self::humanizeEnum($status);
+    }
+
+    private static function onboardingColor(string $status): string
+    {
+        return strtolower($status) === 'onboarded' ? '#2fb344' : '#f59f00';
+    }
+
+    /** "NoSensorDataImpairedCommunication" → "No sensor data impaired communication". */
+    private static function humanizeEnum(string $value): string
+    {
+        $spaced = preg_replace('/(?<!^)(?=[A-Z])/', ' ', $value) ?? $value;
+        return ucfirst(strtolower($spaced));
     }
 
     // ------------------------------------------------------------------
@@ -563,11 +724,11 @@ class PluginDefendersyncSecurity extends CommonGLPI
      * tab so fresh data renders. The sync can take a few seconds per machine
      * (machine detail + findings), hence the spinner state.
      */
-    private static function syncNowButton(int $computerId): string
+    private static function syncNowButton(string $itemtype, int $itemsId): string
     {
         $url     = Plugin::getWebDir('defendersync', true) . '/ajax/syncnow.php';
         $okMsg   = __('Defender sync completed', 'defendersync');
-        $noneMsg = __('No Defender machine matched this computer', 'defendersync');
+        $noneMsg = __('No Defender machine matched this item', 'defendersync');
         $failMsg = __('Sync failed: ', 'defendersync');
         $label   = __('Sync now', 'defendersync');
         $working = __('Syncing…', 'defendersync');
@@ -584,7 +745,8 @@ class PluginDefendersyncSecurity extends CommonGLPI
             . '    btn.innerHTML = \'<span class="spinner-border spinner-border-sm me-1"></span>\' + ' . json_encode($working) . ';'
             . '    var fd = new FormData();'
             . '    fd.append("_glpi_csrf_token", getAjaxCsrfToken());'
-            . '    fd.append("computers_id", ' . json_encode((string) $computerId) . ');'
+            . '    fd.append("itemtype", ' . json_encode($itemtype) . ');'
+            . '    fd.append("items_id", ' . json_encode((string) $itemsId) . ');'
             . '    fetch(' . json_encode($url) . ', { method: "POST", body: fd, credentials: "same-origin" })'
             // Parse as text first: a PHP fatal/timeout returns an HTML error
             // page, and a bare r.json() would collapse it into the useless

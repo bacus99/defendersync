@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.1.0 — 2026-07-15
+
+### Added
+- **NetworkEquipment support for the findings sync.** Network devices
+  (routers, switches) discovered via Defender's authenticated SNMP scans are
+  ordinary Machine entities on the same `/api/machines` schema as computers,
+  so they're matched by hostname exactly like a Computer — no API client
+  changes needed. New "Sync these itemtypes" checkboxes on the config form
+  (Setup > General > DefenderSync) enable/disable Computer and Network
+  equipment independently; Computer stays on by default. Note: network
+  devices only appear in Defender if Authenticated network scans are
+  configured on the tenant — otherwise they'll consistently show "no match".
+  Printers are explicitly NOT supported: Defender for Endpoint's own API
+  doesn't track them — they require Microsoft Defender for IoT / Enterprise
+  IoT, a separate product and API, out of scope here.
+- The Defender Security tab, the "Sync now" button, and the vulnerability
+  reverse view ("Affected items") now all work identically for Computer and
+  NetworkEquipment.
+- **Switch stack/cluster hostname handling.** Stacked switches are inventoried
+  in GLPI as one NetworkEquipment per physical unit (own serial, own rack
+  position — e.g. `CTN1-SW-01 - Switch 2 - 2`), but the stack has a single
+  network identity, so Defender only ever reports the base hostname
+  (`CTN1-SW-01`). `PluginDefendersyncSync::baseHostname()` strips the
+  trailing `- Switch ...` suffix before the hostname search (NetworkEquipment
+  only); every stack member then resolves to the same Defender machine and
+  shares its exposure/findings.
+
+### Changed
+- **Schema**: `glpi_plugin_defendersync_assets` and
+  `..._vulnerabilities_items` now key on `(itemtype, items_id)` instead of
+  `computers_id`, to serve multiple itemtypes from one cache. Existing rows
+  are migrated automatically (`itemtype = 'Computer'`, `items_id =
+  computers_id`) on upgrade — no data loss.
+- `PluginDefendersyncExposure::forComputer()` is unchanged for existing
+  consumers (impact360); a new `forItem($itemtype, $itemsId)` generalizes it.
+- Cron batching (`sync_batch_size` > 0) now processes one itemtype per run,
+  round-robining to the next enabled itemtype once a full pass over the
+  current one completes.
+
+## 1.0.2 — 2026-07-15
+
+### Added
+- **Device Status on the Computer › Defender Security tab**: sensor health
+  (`healthStatus`), onboarding status (`onboardingStatus`), OS
+  platform/version, and device value are now cached alongside risk
+  score/exposure level (`glpi_plugin_defendersync_assets` — 5 new columns)
+  and shown as a stat row under the exposure banner. All fields come inline
+  from the same `GET /api/machines/{id}` call the sync already makes — no
+  extra API request. A degraded/inactive sensor now surfaces its own warning
+  banner, since exposure data for that machine may be stale until it reports
+  again.
+
 ## 1.0.1 — 2026-07-14
 
 ### Added
