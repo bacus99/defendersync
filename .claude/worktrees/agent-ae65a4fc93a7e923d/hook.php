@@ -1,0 +1,199 @@
+<?php
+
+/**
+ * Install / upgrade / uninstall hooks for DefenderSync.
+ */
+
+function plugin_defendersync_install(): bool
+{
+    /** @var \DBmysql $DB */
+    global $DB;
+
+    // ── Fresh install ─────────────────────────────────────────────────────
+    if (!$DB->tableExists('glpi_plugin_defendersync_configs')) {
+        $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_configs` (
+            `id`                   int unsigned      NOT NULL AUTO_INCREMENT,
+            `api_url`              varchar(255)      NOT NULL DEFAULT 'https://api.securitycenter.microsoft.com',
+            `tenant_id`            varchar(255)      NOT NULL DEFAULT '',
+            `client_id`            varchar(255)      NOT NULL DEFAULT '',
+            `client_secret`        text              NOT NULL,
+            `ssl_verify`           tinyint(1)        NOT NULL DEFAULT 1,
+            `dry_run`              tinyint(1)        NOT NULL DEFAULT 0,
+            `review_queue_enabled` tinyint(1)        NOT NULL DEFAULT 1,
+            `sync_enabled`         tinyint(1)        NOT NULL DEFAULT 1,
+            `sync_batch_size`      int unsigned      NOT NULL DEFAULT 0,
+            `sync_cursor`          int unsigned      NOT NULL DEFAULT 0,
+            `date_mod`             timestamp         NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                             ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+          COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;");
+
+        $DB->insert('glpi_plugin_defendersync_configs', [
+            'id'                   => 1,
+            'api_url'              => 'https://api.securitycenter.microsoft.com',
+            'tenant_id'            => '',
+            'client_id'            => '',
+            'client_secret'        => '',
+            'ssl_verify'           => 1,
+            'dry_run'              => 0,
+            'review_queue_enabled' => 1,
+            'sync_enabled'         => 1,
+            'sync_batch_size'      => 0,
+            'sync_cursor'          => 0,
+        ]);
+    }
+
+    // ── Per-uninstall-model toggle ─────────────────────────────────────────
+    if (!$DB->tableExists('glpi_plugin_defendersync_models')) {
+        $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_models` (
+            `id`                         int unsigned NOT NULL AUTO_INCREMENT,
+            `plugin_uninstall_models_id` int unsigned NOT NULL,
+            `enabled`                    tinyint(1)   NOT NULL DEFAULT 0,
+            PRIMARY KEY (`id`),
+            UNIQUE KEY `plugin_uninstall_models_id` (`plugin_uninstall_models_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+          COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;");
+    }
+
+    if (!$DB->tableExists('glpi_plugin_defendersync_reviews')) {
+        $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_reviews` (
+            `id`            int unsigned NOT NULL AUTO_INCREMENT,
+            `computer_name` varchar(255) NOT NULL DEFAULT '',
+            `context`       varchar(255) NOT NULL DEFAULT '',
+            `status`        varchar(32)  NOT NULL DEFAULT 'pending',
+            `machine_ids`   text NULL,
+            `date_mod`      timestamp    NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                            ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            KEY `status` (`status`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+          COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;");
+    }
+
+    // Synced machine headline cache. Defender machine ids are hex STRINGS
+    // (not ints); an unmatched check is a placeholder row with
+    // defender_machine_id = ''. riskScore/exposureLevel are Defender enums
+    // (None/Informational/Low/Medium/High), stored as strings.
+    if (!$DB->tableExists('glpi_plugin_defendersync_assets')) {
+        $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_assets` (
+            `id`                  int unsigned NOT NULL AUTO_INCREMENT,
+            `computers_id`        int unsigned NOT NULL,
+            `defender_machine_id` varchar(64)  NOT NULL DEFAULT '',
+            `risk_score`          varchar(32)  NOT NULL DEFAULT '',
+            `exposure_level`      varchar(32)  NOT NULL DEFAULT '',
+            `critical_count`      int unsigned NOT NULL DEFAULT 0,
+            `high_count`          int unsigned NOT NULL DEFAULT 0,
+            `medium_count`        int unsigned NOT NULL DEFAULT 0,
+            `low_count`           int unsigned NOT NULL DEFAULT 0,
+            `exploits_count`      int unsigned NOT NULL DEFAULT 0,
+            `last_seen`           timestamp    NULL DEFAULT NULL,
+            `match_status`        varchar(32)  NOT NULL DEFAULT 'matched',
+            `date_sync`           timestamp    NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                              ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            UNIQUE KEY `computer_machine` (`computers_id`, `defender_machine_id`),
+            KEY `computers_id` (`computers_id`),
+            KEY `defender_machine_id` (`defender_machine_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+          COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;");
+    }
+
+    // ── Vulnerability catalog + N-N link (3-table model) ──────────────────
+    // Catalog: one row per Defender vulnerability (CVE), persisted across
+    // syncs. Unlike Nexpose, the Defender per-machine vulnerabilities payload
+    // carries the full detail inline, so no extra per-vuln API call is needed.
+    if (!$DB->tableExists('glpi_plugin_defendersync_vulnerabilities')) {
+        $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_vulnerabilities` (
+            `id`                int unsigned NOT NULL AUTO_INCREMENT,
+            `defender_vuln_id`  varchar(255) NOT NULL,
+            `cve`               varchar(64)  NOT NULL DEFAULT '',
+            `title`             text         NOT NULL,
+            `severity`          varchar(32)  NOT NULL DEFAULT '',
+            `cvss`              varchar(16)  NOT NULL DEFAULT '',
+            `exploitable`       tinyint(1)   NOT NULL DEFAULT 0,
+            `published`         date DEFAULT NULL,
+            `description`       text DEFAULT NULL,
+            `date_mod`          timestamp    NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                        ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            UNIQUE KEY `defender_vuln_id` (`defender_vuln_id`),
+            KEY `cve` (`cve`),
+            KEY `severity` (`severity`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+          COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;");
+    }
+
+    // N-N: the "Vulnerable Item" — instance state lives HERE (status, proof,
+    // first/last seen). Findings absent on a later sync flip to `remediated`,
+    // they are never deleted (history preserved).
+    if (!$DB->tableExists('glpi_plugin_defendersync_vulnerabilities_items')) {
+        $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_vulnerabilities_items` (
+            `id`                                     int unsigned NOT NULL AUTO_INCREMENT,
+            `plugin_defendersync_vulnerabilities_id` int unsigned NOT NULL,
+            `computers_id`                           int unsigned NOT NULL,
+            `status`                                 varchar(32)  NOT NULL DEFAULT 'vulnerable',
+            `proof`                                  text DEFAULT NULL,
+            `first_seen`                             timestamp NULL DEFAULT NULL,
+            `last_seen`                              timestamp NULL DEFAULT NULL,
+            PRIMARY KEY (`id`),
+            UNIQUE KEY `vuln_computer` (`plugin_defendersync_vulnerabilities_id`, `computers_id`),
+            KEY `computers_id` (`computers_id`),
+            KEY `status` (`status`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+          COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;");
+    } else {
+        // Per-finding detection proof (installed software + fixing KB, from
+        // /api/vulnerabilities/machinesVulnerabilities). Guard kept in case a
+        // pre-release install exists without the column.
+        if (!$DB->fieldExists('glpi_plugin_defendersync_vulnerabilities_items', 'proof')) {
+            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_vulnerabilities_items`
+                ADD `proof` text DEFAULT NULL AFTER `status`");
+        }
+    }
+
+    // ── Plugin right: read-only access to the Computer › Security tab ──────
+    PluginDefendersyncProfile::install();
+
+    // ── Automatic action (cron): pull Defender findings ────────────────────
+    // Registered here so it appears under Setup > Automatic actions. Idempotent:
+    // CronTask::register no-ops if the task already exists.
+    $cron = new CronTask();
+    if (!$cron->getFromDBbyName('PluginDefendersyncSync', PluginDefendersyncSync::CRON_NAME)) {
+        CronTask::register(
+            'PluginDefendersyncSync',
+            PluginDefendersyncSync::CRON_NAME,
+            PluginDefendersyncSync::CRON_FREQUENCY,
+            [
+                'state' => CronTask::STATE_WAITING,
+                'mode'  => CronTask::MODE_EXTERNAL,
+            ]
+        );
+    }
+
+    return true;
+}
+
+function plugin_defendersync_uninstall(): bool
+{
+    /** @var \DBmysql $DB */
+    global $DB;
+
+    // Remove the plugin right from every profile.
+    PluginDefendersyncProfile::uninstall();
+
+    // Remove the automatic action so it doesn't linger in glpi_crontasks.
+    $cron = new CronTask();
+    if ($cron->getFromDBbyName('PluginDefendersyncSync', PluginDefendersyncSync::CRON_NAME)) {
+        $cron->delete(['id' => $cron->getID()]);
+    }
+
+    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_configs`");
+    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_models`");
+    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_reviews`");
+    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_assets`");
+    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_vulnerabilities`");
+    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_vulnerabilities_items`");
+
+    return true;
+}

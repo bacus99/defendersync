@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.0 — 2026-07-29
+
+### Added
+- **More Device Status fields** on the Computer/NetworkEquipment › Defender
+  Security tab: Defender AV status (`defenderAvStatus`), agent version
+  (`agentVersion`), and machine tags (`machineTags`) — alongside the existing
+  sensor health and onboarding status. All three come inline from the same
+  `GET /api/machines/{id}` call the sync already makes — no extra API
+  request. `glpi_plugin_defendersync_assets` gains 3 new columns
+  (`agent_version`, `machine_tags`, `defender_av_status`). A degraded/disabled
+  AV status now surfaces its own warning banner, same pattern as the sensor
+  health warning.
+
+## 1.1.1 — 2026-07-16
+
+### Changed
+- **Device Status tiles** on the Computer/NetworkEquipment › Defender Security
+  tab (Sensor health, Onboarding status, Operating system, Device value) now
+  show the label above the value, matching the convention adopted across the
+  sibling plugins rather than the value-first layout used at launch.
+
 ## 1.1.0 — 2026-07-15
 
 ### Added

@@ -12,7 +12,7 @@
 
 use Glpi\Plugin\Hooks;
 
-define('PLUGIN_DEFENDERSYNC_VERSION',          '1.1.0');
+define('PLUGIN_DEFENDERSYNC_VERSION',          '1.2.0');
 define('PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION', '11.0.0');
 define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.0.99');
 

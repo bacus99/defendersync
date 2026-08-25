@@ -170,6 +170,9 @@ class PluginDefendersyncSecurity extends CommonGLPI
         // ── Device status (sensor health, onboarding, OS, device value) ────
         self::renderDeviceStatus($summary);
 
+        // ── Vulnerability aging (>45-day critical/high, full/aged drilldown) ─
+        self::renderVulnerabilityAging($findings);
+
         // ── Ambiguous match warning ────────────────────────────────────────
         $ambiguous = array_filter($real, static function ($a): bool {
             return ($a['match_status'] ?? 'matched') === 'ambiguous';
@@ -341,7 +344,7 @@ class PluginDefendersyncSecurity extends CommonGLPI
             'SELECT' => [
                 'v.id AS vuln_id',
                 'v.cve', 'v.title', 'v.severity', 'v.cvss', 'v.exploitable',
-                'v.description',
+                'v.description', 'v.published',
                 'i.status', 'i.proof', 'i.first_seen', 'i.last_seen',
             ],
             'FROM'       => 'glpi_plugin_defendersync_vulnerabilities_items AS i',
@@ -402,6 +405,9 @@ class PluginDefendersyncSecurity extends CommonGLPI
             'os_platform'          => '',
             'os_version'           => '',
             'device_value'         => '',
+            'agent_version'        => '',
+            'machine_tags'         => '',
+            'defender_av_status'   => '',
         ];
 
         foreach ($assets as $a) {
@@ -426,6 +432,10 @@ class PluginDefendersyncSecurity extends CommonGLPI
                 $summary['onboarding_status'],
                 trim((string) ($a['onboarding_status'] ?? ''))
             );
+            $summary['defender_av_status'] = self::worstAvStatus(
+                $summary['defender_av_status'],
+                trim((string) ($a['defender_av_status'] ?? ''))
+            );
             // Descriptive attributes (not a severity ranking) — first non-empty wins.
             if ($summary['os_platform'] === '') {
                 $summary['os_platform'] = trim((string) ($a['os_platform'] ?? ''));
@@ -435,6 +445,12 @@ class PluginDefendersyncSecurity extends CommonGLPI
             }
             if ($summary['device_value'] === '') {
                 $summary['device_value'] = trim((string) ($a['device_value'] ?? ''));
+            }
+            if ($summary['agent_version'] === '') {
+                $summary['agent_version'] = trim((string) ($a['agent_version'] ?? ''));
+            }
+            if ($summary['machine_tags'] === '') {
+                $summary['machine_tags'] = trim((string) ($a['machine_tags'] ?? ''));
             }
 
             $seen = $a['last_seen'] ?? null;
@@ -485,6 +501,35 @@ class PluginDefendersyncSecurity extends CommonGLPI
     }
 
     /**
+     * Keep the worse of two Defender defenderAvStatus values — an AV that
+     * isn't updated/reporting means this machine's protection (not just its
+     * telemetry) may be degraded.
+     */
+    private static function worstAvStatus(string $current, string $candidate): string
+    {
+        $rank = [
+            'updated'       => 0,
+            'unknown'       => 1,
+            'notsupported'  => 2,
+            'notreporting'  => 3,
+            'notupdated'    => 4,
+            'disabled'      => 5,
+        ];
+        $rc = $rank[strtolower($current)] ?? -1;
+        $rn = $rank[strtolower($candidate)] ?? -1;
+        return $rn > $rc ? $candidate : $current;
+    }
+
+    /**
+     * True when the Defender AV status indicates the machine's antivirus
+     * protection may be degraded (not just stale telemetry).
+     */
+    private static function isAvDegraded(string $avStatus): bool
+    {
+        return in_array(strtolower($avStatus), ['notupdated', 'disabled', 'notreporting'], true);
+    }
+
+    /**
      * True when the sensor health status indicates the machine has stopped
      * (or is struggling to) report to Defender — the cached exposure data for
      * it may be stale.
@@ -522,8 +567,12 @@ class PluginDefendersyncSecurity extends CommonGLPI
         $osPlatform = trim((string) $summary['os_platform']);
         $osVersion  = trim((string) $summary['os_version']);
         $deviceVal  = trim((string) $summary['device_value']);
+        $agentVer   = trim((string) $summary['agent_version']);
+        $tags       = trim((string) $summary['machine_tags']);
+        $avStatus   = trim((string) $summary['defender_av_status']);
 
-        if ($health === '' && $onboarding === '' && $osPlatform === '' && $deviceVal === '') {
+        if ($health === '' && $onboarding === '' && $osPlatform === '' && $deviceVal === ''
+            && $agentVer === '' && $tags === '' && $avStatus === '') {
             return;
         }
 
@@ -537,6 +586,16 @@ class PluginDefendersyncSecurity extends CommonGLPI
             echo '</div>';
         }
 
+        if ($avStatus !== '' && self::isAvDegraded($avStatus)) {
+            echo '<div class="alert alert-warning py-2 mb-2">';
+            echo '<i class="ti ti-shield-x me-1"></i>';
+            echo sprintf(
+                __('Defender antivirus status is "%s" on this machine.', 'defendersync'),
+                htmlspecialchars(self::avStatusLabel($avStatus))
+            );
+            echo '</div>';
+        }
+
         echo '<div class="card mb-3">';
         echo '<div class="card-body py-2 d-flex align-items-center flex-wrap gap-4">';
 
@@ -546,22 +605,95 @@ class PluginDefendersyncSecurity extends CommonGLPI
         if ($onboarding !== '') {
             echo self::statTile(__('Onboarding status', 'defendersync'), self::onboardingLabel($onboarding), self::onboardingColor($onboarding));
         }
+        if ($avStatus !== '') {
+            echo self::statTile(__('Defender AV status', 'defendersync'), self::avStatusLabel($avStatus), self::avStatusColor($avStatus));
+        }
+        if ($agentVer !== '') {
+            echo self::statTile(__('Agent version', 'defendersync'), $agentVer, '#495057');
+        }
         if ($osPlatform !== '' || $osVersion !== '') {
             echo self::statTile(__('Operating system', 'defendersync'), trim($osPlatform . ' ' . $osVersion), '#495057');
         }
         if ($deviceVal !== '') {
             echo self::statTile(__('Device value', 'defendersync'), $deviceVal, '#495057');
         }
+        if ($tags !== '') {
+            echo self::statTile(__('Tags', 'defendersync'), $tags, '#495057');
+        }
 
         echo '</div>'; // card-body
         echo '</div>'; // card
     }
 
+    /**
+     * Aging drilldown: critical/high findings that have stayed unremediated
+     * past 45 days, plus a full/aged count for all open findings — mirrors
+     * nexposesync's "Nexpose Information" aging tiles (severity mapping here
+     * is critical/high, not critical/severe).
+     *
+     * @param array<int,array<string,mixed>> $findings
+     */
+    private static function renderVulnerabilityAging(array $findings): void
+    {
+        $critical45  = self::countAged($findings, 'critical');
+        $high45      = self::countAged($findings, 'high');
+        $totalAged45 = self::countAged($findings, null);
+        $totalVulns  = count(array_filter($findings, static function ($f): bool {
+            return ($f['status'] ?? '') === 'vulnerable';
+        }));
+
+        echo '<div class="card mb-3">';
+        echo '<div class="card-header py-2">' . __('Vulnerability aging', 'defendersync') . '</div>';
+        echo '<div class="card-body py-2 d-flex align-items-start flex-wrap gap-4">';
+
+        echo self::statTile(__('Critical Vul > 45 days', 'defendersync'), (string) $critical45, $critical45 > 0 ? '#d63939' : '#495057');
+        echo self::statTile(__('High Vul > 45 days', 'defendersync'), (string) $high45, $high45 > 0 ? '#f59f00' : '#495057');
+        echo self::statTile(__('Total (Crit+High) Vul > 45 days', 'defendersync'), (string) ($critical45 + $high45), ($critical45 + $high45) > 0 ? '#d63939' : '#495057');
+        echo self::statTile(__('Vul. (Full / >45 days)', 'defendersync'), $totalVulns . ' / ' . $totalAged45, $totalAged45 > 0 ? '#d63939' : '#495057');
+
+        echo '</div>'; // card-body
+        echo '</div>'; // card
+    }
+
+    /**
+     * Count currently-vulnerable findings of a given severity whose
+     * vulnerability published date is older than $days — i.e. the CVE has
+     * been public for more than 45 days, not merely "detected 45+ days ago
+     * on this machine". Pass $severity = null to count across all
+     * severities.
+     *
+     * @param array<int,array<string,mixed>> $findings
+     */
+    private static function countAged(array $findings, ?string $severity, int $days = 45): int
+    {
+        $cutoff = time() - $days * DAY_TIMESTAMP;
+        $count  = 0;
+
+        foreach ($findings as $f) {
+            if (($f['status'] ?? '') !== 'vulnerable') {
+                continue;
+            }
+            if ($severity !== null && strtolower(trim((string) ($f['severity'] ?? ''))) !== $severity) {
+                continue;
+            }
+            $published = trim((string) ($f['published'] ?? ''));
+            if ($published === '') {
+                continue;
+            }
+            $ts = strtotime($published);
+            if ($ts !== false && $ts <= $cutoff) {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
     private static function statTile(string $label, string $value, string $color): string
     {
         return '<div class="text-center">'
-            . '<div class="h5 mb-0" style="color:' . $color . '">' . htmlspecialchars($value) . '</div>'
             . '<div class="text-muted small text-uppercase">' . htmlspecialchars($label) . '</div>'
+            . '<div class="h5 mb-0" style="color:' . $color . '">' . htmlspecialchars($value) . '</div>'
             . '</div>';
     }
 
@@ -585,6 +717,17 @@ class PluginDefendersyncSecurity extends CommonGLPI
     private static function onboardingColor(string $status): string
     {
         return strtolower($status) === 'onboarded' ? '#2fb344' : '#f59f00';
+    }
+
+    /** Humanize Defender's PascalCase defenderAvStatus enum. */
+    private static function avStatusLabel(string $status): string
+    {
+        return self::humanizeEnum($status);
+    }
+
+    private static function avStatusColor(string $status): string
+    {
+        return self::isAvDegraded($status) ? '#d63939' : (strtolower($status) === 'updated' ? '#2fb344' : '#6c757d');
     }
 
     /** "NoSensorDataImpairedCommunication" → "No sensor data impaired communication". */

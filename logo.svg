@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="DefenderSync">
+  <rect width="128" height="128" rx="24" fill="#15803d"/>
+  <path d="M64 20 L96 34 V62 C96 86 82 100 64 108 C46 100 32 86 32 62 V34 Z"
+        fill="none" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" stroke-opacity="0.9"/>
+  <polyline points="50,64 60,74 80,52"
+            fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -113,6 +113,9 @@ function plugin_defendersync_install(): bool
             `os_platform`          varchar(64)  NOT NULL DEFAULT '',
             `os_version`           varchar(32)  NOT NULL DEFAULT '',
             `device_value`         varchar(16)  NOT NULL DEFAULT '',
+            `agent_version`        varchar(32)  NOT NULL DEFAULT '',
+            `machine_tags`         varchar(255) NOT NULL DEFAULT '',
+            `defender_av_status`   varchar(32)  NOT NULL DEFAULT '',
             `date_sync`            timestamp    NOT NULL DEFAULT CURRENT_TIMESTAMP
                                               ON UPDATE CURRENT_TIMESTAMP,
             PRIMARY KEY (`id`),
@@ -132,6 +135,15 @@ function plugin_defendersync_install(): bool
                 ADD `os_platform`          varchar(64) NOT NULL DEFAULT '' AFTER `onboarding_status`,
                 ADD `os_version`           varchar(32) NOT NULL DEFAULT '' AFTER `os_platform`,
                 ADD `device_value`         varchar(16) NOT NULL DEFAULT '' AFTER `os_version`");
+        }
+
+        // Agent version, machine tags, Defender AV status — also inline in the
+        // /api/machines/{id} payload the sync already fetches, no new API call.
+        if (!$DB->fieldExists('glpi_plugin_defendersync_assets', 'agent_version')) {
+            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_assets`
+                ADD `agent_version`      varchar(32)  NOT NULL DEFAULT '' AFTER `device_value`,
+                ADD `machine_tags`       varchar(255) NOT NULL DEFAULT '' AFTER `agent_version`,
+                ADD `defender_av_status` varchar(32)  NOT NULL DEFAULT '' AFTER `machine_tags`");
         }
 
         // Multi-itemtype cache key: computers_id → (itemtype, items_id).

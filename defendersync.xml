@@ -3,7 +3,7 @@
    <name>DefenderSync</name>
    <key>defendersync</key>
    <state>stable</state>
-   <logo></logo>
+   <logo>https://raw.githubusercontent.com/bacus99/defendersync/master/logo.svg</logo>
    <description>
       <short>
          <lang name="en_US">Offboards computers from Microsoft Defender for Endpoint when recycled in GLPI and syncs vulnerability findings via cron.</lang>

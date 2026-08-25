@@ -1,0 +1,36 @@
+<?php
+$lang['defendersync'] = [
+    'DefenderSync Configuration'                     => 'Configuration DefenderSync',
+    'Microsoft Defender for Endpoint'                => 'Microsoft Defender for Endpoint',
+    'API URL'                                        => 'URL de l\'API',
+    'Tenant ID'                                      => 'ID du locataire (tenant)',
+    'Client ID (application ID)'                     => 'ID client (ID d\'application)',
+    'Client secret'                                  => 'Secret client',
+    'Leave blank to keep existing secret'            => 'Laisser vide pour conserver le secret actuel',
+    'Verify SSL certificate'                         => 'Vérifier le certificat SSL',
+    'Dry-run mode (log only, do not offboard)'       => 'Mode simulation (journal uniquement, sans retrait)',
+    'Connection settings'                            => 'Paramètres de connexion',
+    'Logs:'                                          => 'Journaux :',
+    'DefenderSync: '                                 => 'DefenderSync : ',
+    'Configuration updated successfully'             => 'Configuration enregistrée',
+    'Save failed: '                                  => 'Échec de l\'enregistrement : ',
+    'Test connection'                                => 'Tester la connexion',
+    'Test failed: '                                  => 'Échec du test : ',
+    'Test failed — check server logs.'               => 'Échec du test — vérifier les journaux serveur.',
+    'Defender API access validated successfully'     => 'L\'accès à l\'API Defender a été validé avec succès',
+    'Please complete the tenant ID, client ID, and client secret.' => 'Veuillez renseigner l\'ID du locataire, l\'ID client et le secret client.',
+    'Proof'                                          => 'Preuve',
+    'Pending approvals'                              => 'Approbations en attente',
+    'Approve'                                        => 'Approuver',
+    'Reject'                                         => 'Rejeter',
+    'Review action completed'                        => 'Action de revue effectuée',
+    'Enable approval queue before offboarding'       => 'Activer la file d\'approbation avant le retrait',
+    'Offboarding is disabled in this build — only the findings sync is active.'
+        => 'Le retrait (offboarding) est désactivé dans cette version — seule la synchronisation des vulnérabilités est active.',
+    'Offboarding is disabled in this build'          => 'Le retrait (offboarding) est désactivé dans cette version',
+    'Save failed — check server logs.'               => 'Échec de l\'enregistrement — voir les journaux serveur.',
+    'Offboard the matching machine from Defender when this model is applied'
+        => 'Retirer (offboard) la machine correspondante de Defender lorsque ce modèle est appliqué',
+    'Matches by hostname (FQDN domain stripped). Respects the global dry-run setting in Setup > General > DefenderSync.'
+        => 'Correspondance par nom d\'hôte (domaine FQDN retiré). Respecte le mode simulation global dans Configuration > Général > DefenderSync.',
+];

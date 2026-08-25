@@ -399,8 +399,8 @@ class PluginDefendersyncSync
         // (None/Informational/Low/Medium/High); lastSeen is an ISO timestamp.
         // Severity counts are NOT on the machine object — derive them from the
         // findings list. healthStatus/onboardingStatus/osPlatform/osVersion/
-        // deviceValue ("Device Status") are inline on the same payload, no
-        // extra API call.
+        // deviceValue/agentVersion/machineTags/defenderAvStatus ("Device
+        // Status") are inline on the same payload, no extra API call.
         $riskScore     = self::extractText($machineData['riskScore'] ?? '');
         $exposureLevel = self::extractText($machineData['exposureLevel'] ?? '');
         $lastSeen      = self::extractDate($machineData['lastSeen'] ?? null);
@@ -409,6 +409,9 @@ class PluginDefendersyncSync
         $osPlatform    = self::extractText($machineData['osPlatform'] ?? '');
         $osVersion     = self::extractText($machineData['osVersion'] ?? '') ?: self::extractText($machineData['version'] ?? '');
         $deviceValue   = self::extractText($machineData['deviceValue'] ?? '');
+        $agentVersion  = self::extractText($machineData['agentVersion'] ?? '');
+        $machineTags   = self::extractTags($machineData['machineTags'] ?? null);
+        $defenderAv    = self::extractText($machineData['defenderAvStatus'] ?? '');
         $counts        = self::countBySeverity($vulns);
 
         $existing = $DB->request([
@@ -434,6 +437,9 @@ class PluginDefendersyncSync
                 'os_platform'          => mb_substr($osPlatform, 0, 64),
                 'os_version'           => mb_substr($osVersion, 0, 32),
                 'device_value'         => mb_substr($deviceValue, 0, 16),
+                'agent_version'        => mb_substr($agentVersion, 0, 32),
+                'machine_tags'         => mb_substr($machineTags, 0, 255),
+                'defender_av_status'   => mb_substr($defenderAv, 0, 32),
             ], ['id' => (int) $existing['id']]);
             return (int) $existing['id'];
         }
@@ -456,6 +462,9 @@ class PluginDefendersyncSync
             'os_platform'          => mb_substr($osPlatform, 0, 64),
             'os_version'           => mb_substr($osVersion, 0, 32),
             'device_value'         => mb_substr($deviceValue, 0, 16),
+            'agent_version'        => mb_substr($agentVersion, 0, 32),
+            'machine_tags'         => mb_substr($machineTags, 0, 255),
+            'defender_av_status'   => mb_substr($defenderAv, 0, 32),
         ]);
 
         return (int) $insertId;
@@ -497,6 +506,9 @@ class PluginDefendersyncSync
             'os_platform'          => '',
             'os_version'           => '',
             'device_value'         => '',
+            'agent_version'        => '',
+            'machine_tags'         => '',
+            'defender_av_status'   => '',
         ];
 
         if (!empty($existing['id'])) {
@@ -810,6 +822,23 @@ class PluginDefendersyncSync
         $stripped = $stripped !== null ? trim($stripped) : '';
 
         return $stripped !== '' ? $stripped : $name;
+    }
+
+    /**
+     * Defender's machineTags is a JSON array of user-assigned strings
+     * (device grouping tags); flatten to a comma-joined string for storage.
+     */
+    private static function extractTags($value): string
+    {
+        if (!is_array($value)) {
+            return '';
+        }
+        $tags = array_filter(array_map(static function ($tag): string {
+            return self::extractText($tag);
+        }, $value), static function (string $tag): bool {
+            return $tag !== '';
+        });
+        return implode(', ', $tags);
     }
 
     private static function extractText($value): string
