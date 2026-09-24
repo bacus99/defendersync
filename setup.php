@@ -14,7 +14,7 @@ use Glpi\Plugin\Hooks;
 
 define('PLUGIN_DEFENDERSYNC_VERSION',          '1.2.0');
 define('PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION', '11.0.0');
-define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.0.99');
+define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.99.99');
 
 // PARKED: machine offboarding is not permitted on our Defender tenant yet, so
 // the whole removal side (recycle/purge listeners, per-model toggle, approval
@@ -31,7 +31,11 @@ function plugin_init_defendersync(): void
     /** @var array $PLUGIN_HOOKS */
     global $PLUGIN_HOOKS;
 
-    $PLUGIN_HOOKS[Hooks::CSRF_COMPLIANT]['defendersync'] = true;
+    // Literal key, not Hooks::CSRF_COMPLIANT: GLPI 12 removed that
+    // constant, and referencing it is a fatal at plugin load (it
+    // surfaces as the misleading "function plugin_<slug>_install is
+    // missing"). GLPI 11 and 12 both read the string key identically.
+    $PLUGIN_HOOKS['csrf_compliant']['defendersync'] = true;
 
     // Tab on Setup > General (Config item) — Defender API connection settings.
     Plugin::registerClass('PluginDefendersyncConfig', ['addtabon' => ['Config']]);
