@@ -10,7 +10,7 @@
  * refresh of the local cache, not a page render.
  */
 
-include('../../../inc/includes.php');
+// No include of GLPI's inc/includes.php: the kernel has already booted before a plugin script runs (GLPI 11 and 12); the relative path fails when the plugin lives in a marketplace directory outside the GLPI root.
 
 Session::checkLoginUser();
 
@@ -36,6 +36,20 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST'
     || !isset(PluginDefendersyncSync::SUPPORTED_ITEMTYPES[$itemtype])) {
     http_response_code(400);
     echo json_encode(['ok' => false, 'error' => 'Bad request']);
+    exit;
+}
+
+// Item-level authorization. The plugin right above only says the user may use
+// this plugin; the sync must also be allowed on THIS item (entity scope and the
+// user's own right on it). Without this, anyone holding the plugin right could
+// trigger an outbound Defender call and cache writes for any item id in any
+// entity. READ is enough: the sync only writes this plugin's own cache tables,
+// never the item. One generic answer for "missing" and "forbidden" so the
+// endpoint cannot be used to probe which ids exist.
+$target = class_exists($itemtype) ? new $itemtype() : null;
+if (!($target instanceof CommonDBTM) || !$target->can($itemsId, READ)) {
+    http_response_code(404);
+    echo json_encode(['ok' => false, 'error' => 'Not found']);
     exit;
 }
 
