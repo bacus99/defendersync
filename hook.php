@@ -25,6 +25,8 @@ function plugin_defendersync_install(): bool
             `sync_cursor`           int unsigned      NOT NULL DEFAULT 0,
             `sync_itemtypes`        varchar(255)      NOT NULL DEFAULT 'Computer',
             `sync_active_itemtype`  varchar(100)      NOT NULL DEFAULT 'Computer',
+            `sync_stall_item`       varchar(120)      NOT NULL DEFAULT '',
+            `sync_stall_count`      int unsigned      NOT NULL DEFAULT 0,
             `date_mod`              timestamp         NOT NULL DEFAULT CURRENT_TIMESTAMP
                                              ON UPDATE CURRENT_TIMESTAMP,
             PRIMARY KEY (`id`)
@@ -59,6 +61,15 @@ function plugin_defendersync_install(): bool
         }
     }
 
+    // Poison-item stall counter next to the batching cursor (1.3.0): which item
+    // the last runs were circuit-breaker-aborted on (<itemtype>#<id>) and how many runs in a row.
+    // Additive; the defaults mean "no stall", i.e. the pre-1.3.0 state.
+    if (!$DB->fieldExists('glpi_plugin_defendersync_configs', 'sync_stall_count', false)) {
+        $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_configs`
+            ADD `sync_stall_item`  varchar(120) NOT NULL DEFAULT '' AFTER `sync_active_itemtype`,
+            ADD `sync_stall_count` int unsigned NOT NULL DEFAULT 0 AFTER `sync_stall_item`");
+    }
+
     // ── Per-uninstall-model toggle ─────────────────────────────────────────
     if (!$DB->tableExists('glpi_plugin_defendersync_models')) {
         $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_models` (
@@ -84,6 +95,13 @@ function plugin_defendersync_install(): bool
             KEY `status` (`status`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
           COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;");
+    }
+
+    // At-most-once approvals (1.3.0): claim_token / claimed_at / result on the
+    // review queue, used by PluginDefendersyncDestructiveguard::claim() and
+    // settle(). Additive and fieldExists-guarded.
+    if (!plugin_defendersync_claim_columns_install()) {
+        return false;
     }
 
     // Synced machine headline cache. Defender machine ids are hex STRINGS
@@ -236,6 +254,11 @@ function plugin_defendersync_install(): bool
         }
     }
 
+    // ── Run history (1.3.0): one row per cron pass / manual sync ──────────────
+    if (!plugin_defendersync_runs_install()) {
+        return false;
+    }
+
     // ── Plugin right: read-only access to the Defender Security tab ────────
     PluginDefendersyncProfile::install();
 
@@ -278,6 +301,97 @@ function plugin_defendersync_uninstall(): bool
     $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_assets`");
     $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_vulnerabilities`");
     $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_vulnerabilities_items`");
+
+    plugin_defendersync_runs_uninstall();
+
+    return true;
+}
+
+/**
+ * Creates glpi_plugin_defendersync_runs (run history of the cron pass and of
+ * manual syncs, see PluginDefendersyncRunhealth), or brings an older copy up
+ * to date. Returns false on a DDL failure so the install hook can report it.
+ * Raw DDL through $DB->doQuery() inside try / catch (it throws on failure in
+ * GLPI 11 and 12); existence checks pass $usecache = false.
+ */
+function plugin_defendersync_runs_install(): bool
+{
+    global $DB;
+
+    $table = 'glpi_plugin_defendersync_runs';
+
+    try {
+        if (!$DB->tableExists($table, false)) {
+            $DB->doQuery(
+                "CREATE TABLE `$table` (
+                    `id`           INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    `job`          VARCHAR(64)  NOT NULL DEFAULT 'sync',
+                    `triggered_by` VARCHAR(16)  NOT NULL DEFAULT 'cron',
+                    `started_at`   TIMESTAMP NULL DEFAULT NULL,
+                    `finished_at`  TIMESTAMP NULL DEFAULT NULL,
+                    `outcome`      VARCHAR(16)  NOT NULL DEFAULT 'running',
+                    `processed`    INT UNSIGNED NOT NULL DEFAULT 0,
+                    `failed`       INT UNSIGNED NOT NULL DEFAULT 0,
+                    `skipped`      INT UNSIGNED NOT NULL DEFAULT 0,
+                    `error`        VARCHAR(500) NOT NULL DEFAULT '',
+                    PRIMARY KEY (`id`),
+                    KEY `job_started` (`job`, `started_at`),
+                    KEY `job_outcome_finished` (`job`, `outcome`, `finished_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                  COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC"
+            );
+        }
+    } catch (\Throwable $e) {
+        \Toolbox::logInFile('defendersync', '[install] runs table failed: ' . get_class($e) . "\n", true);
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * Adds the columns DestructiveGuard::claim() / settle() need on the approval
+ * queue: claim_token, claimed_at (TIMESTAMP) and a result text for the
+ * per-machine outcome shown to administrators. Additive, re-runnable.
+ */
+function plugin_defendersync_claim_columns_install(): bool
+{
+    global $DB;
+
+    $table = 'glpi_plugin_defendersync_reviews';
+
+    try {
+        if (!$DB->tableExists($table, false)) {
+            return true;
+        }
+        if (!$DB->fieldExists($table, 'claim_token', false)) {
+            $DB->doQuery("ALTER TABLE `$table` ADD `claim_token` VARCHAR(32) NULL DEFAULT NULL");
+        }
+        if (!$DB->fieldExists($table, 'claimed_at', false)) {
+            $DB->doQuery("ALTER TABLE `$table` ADD `claimed_at` TIMESTAMP NULL DEFAULT NULL");
+        }
+        if (!$DB->fieldExists($table, 'result', false)) {
+            $DB->doQuery("ALTER TABLE `$table` ADD `result` VARCHAR(500) NOT NULL DEFAULT ''");
+        }
+    } catch (\Throwable $e) {
+        \Toolbox::logInFile('defendersync', '[install] claim columns failed: ' . get_class($e) . "\n", true);
+        return false;
+    }
+
+    return true;
+}
+
+/** Uninstall: the runs table is plugin-owned history, safe to drop (the claim columns go with the reviews table). */
+function plugin_defendersync_runs_uninstall(): bool
+{
+    global $DB;
+
+    try {
+        $DB->doQuery('DROP TABLE IF EXISTS `glpi_plugin_defendersync_runs`');
+    } catch (\Throwable $e) {
+        \Toolbox::logInFile('defendersync', '[uninstall] runs table failed: ' . get_class($e) . "\n", true);
+        return false;
+    }
 
     return true;
 }

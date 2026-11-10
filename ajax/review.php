@@ -2,7 +2,8 @@
 
 /**
  * DefenderSync — AJAX review action endpoint.
- * Accepts approve/reject actions for pending offboardings.
+ * Accepts approve/reject actions for pending offboardings, and retry/dismiss
+ * for approvals that ended in needs_attention (failed or interrupted).
  */
 
 // No include of GLPI's inc/includes.php: the kernel has already booted before a plugin script runs (GLPI 11 and 12); the relative path fails when the plugin lives in a marketplace directory outside the GLPI root.
@@ -33,14 +34,18 @@ if (!PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED) {
 $action = strtolower((string) ($_POST['review_action'] ?? ''));
 $reviewId = (int) ($_POST['review_id'] ?? 0);
 
-if (!in_array($action, ['approve', 'reject'], true) || $reviewId <= 0) {
+if (!in_array($action, ['approve', 'reject', 'retry', 'dismiss'], true) || $reviewId <= 0) {
     Session::addMessageAfterRedirect(__('Invalid review action', 'defendersync'), false, ERROR);
     Html::redirect(Config::getFormURL() . '?forcetab=PluginDefendersyncConfig$1');
 }
 
 try {
-    PluginDefendersyncReview::handleAction($reviewId, $action);
-    Session::addMessageAfterRedirect(__('Review action completed', 'defendersync'), true);
+    if (PluginDefendersyncReview::handleAction($reviewId, $action)) {
+        Session::addMessageAfterRedirect(__('Review action completed', 'defendersync'), true);
+    } else {
+        // false = the row is not in the state the action needs (already handled) or the claim was lost.
+        Session::addMessageAfterRedirect(__('This review item was already handled or could not be claimed.', 'defendersync'), false, WARNING);
+    }
 } catch (Throwable $e) {
     Session::addMessageAfterRedirect($e->getMessage(), false, ERROR);
 }

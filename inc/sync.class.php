@@ -28,6 +28,55 @@ class PluginDefendersyncSync
     const RETENTION_DAYS = 30;
 
     /**
+     * Run-health job names (PluginDefendersyncRunhealth, since 1.3.0). The cron
+     * pass is 'sync'; a manual "Sync now" on one item is recorded under its OWN
+     * job name, never under 'sync', so one successful click can never become
+     * the cron job's newest run / last success and hide failed nights from the
+     * banner and the guards.
+     */
+    const RUN_JOB      = 'sync';
+    const RUN_JOB_ITEM = 'sync_item';
+
+    /**
+     * A 'running' row older than this is a run that never finished. Must exceed
+     * the longest legitimate cron pass (an unbatched pass over a large fleet
+     * makes 3+ API calls per item against Defender's ~100 calls/minute limit,
+     * so it can take hours) and stay below the cron frequency (24 h). Passed to
+     * begin(), the guard and the banner alike. 12 hours.
+     */
+    const RUN_STUCK_AFTER = 43200;
+
+    /**
+     * FLOOR of the staleness window (banner, guards): 2 days, one missed night
+     * tolerated. The effective window is runMaxAge() = max(this, 2 x the cron
+     * task's configured frequency). Never pass this constant directly to the
+     * banner or the guard: call runMaxAge() so both always see the same value.
+     */
+    const RUN_MAX_AGE = 172800;
+
+    /**
+     * Poison-item stall counter (batched mode only): after this many runs in a
+     * row aborted by the circuit breaker on the same item, the item is parked
+     * for one pass: counted in `skipped`, logged, and the run continues past
+     * it. Stored next to the cursor (sync_stall_item / sync_stall_count).
+     * It moves ONLY for a circuit-breaker abort: a permanent auth failure is
+     * systemic (an expired secret would park a healthy first item) and a
+     * per-item failure never holds the cursor (see run()). While a park is
+     * active its record is never overwritten by a different item, and it is
+     * cleared only when a run succeeds (success / partial).
+     */
+    const STALL_LIMIT = 3;
+
+    /**
+     * Not-found write cap (cron pass only): an item that currently has a real
+     * Defender machine row may be flipped to "unmatched" by at most this share
+     * of the run's known matched items (from MIN_FLIPS flips up, and never all
+     * of them). See notFoundWriteAllowed().
+     */
+    const NOTFOUND_MAX_RATIO = 0.25;
+    const NOTFOUND_MIN_FLIPS = 5;
+
+    /**
      * Itemtypes the findings sync can target, mapped to their GLPI table.
      * Both tables carry the standard `id`/`name`/`is_deleted` columns this
      * sync relies on. Order here is the round-robin order used when batching
@@ -45,6 +94,107 @@ class PluginDefendersyncSync
      */
     private static array $vulnCache = [];
 
+    /** Per-process cache of runMaxAge(); reset at the top of every run(). */
+    private static ?int $runMaxAgeCache = null;
+
+    /** Per-item sweeps skipped by the run-health guard in this run(); reported in the run's summary line. */
+    private static int $guardSkippedThisRun = 0;
+
+    /** True once the guard's health verdict was computed for this run() (it does not change within a run). */
+    private static bool $sweepChecked = false;
+
+    /** The guard's refusal reason for this run(), or null when sweeps are allowed. */
+    private static ?string $sweepRefusal = null;
+
+    private static bool $guardWarned = false;
+
+    /** Items of this run() that currently hold a real machine row (the not-found cap's reference population). */
+    private static int $knownMatched = 0;
+
+    /** Real-match -> "unmatched" flips attempted in this run() (counted before the cap decides). */
+    private static int $flipsThisRun = 0;
+
+    /** The not-found cap's refusal reason once it tripped in this run(), else null (sticky for the rest of the run). */
+    private static ?string $notFoundCapReason = null;
+
+    /**
+     * Effective staleness window in seconds, shared by the banner and every
+     * guard call: max(RUN_MAX_AGE, 2 x the configured frequency of this
+     * plugin's cron task). Falls back to RUN_MAX_AGE when the task row is
+     * missing or unreadable. Never throws.
+     */
+    public static function runMaxAge(): int
+    {
+        if (self::$runMaxAgeCache !== null) {
+            return self::$runMaxAgeCache;
+        }
+        $age = self::RUN_MAX_AGE;
+        try {
+            $cron = new CronTask();
+            if ($cron->getFromDBbyName(self::class, self::CRON_NAME)) {
+                $frequency = (int) ($cron->fields['frequency'] ?? 0);
+                if ($frequency > 0) {
+                    $age = max($age, 2 * $frequency);
+                }
+            }
+        } catch (\Throwable $e) {
+            // keep the floor
+        }
+        return self::$runMaxAgeCache = $age;
+    }
+
+    /**
+     * Run-health banner for every screen that shows synced data (Security tab,
+     * global vulnerability list and detail page, config card). One wrapper so
+     * every screen passes the same arguments:
+     *  - showDetail = the viewer holds the config UPDATE right: the detail line
+     *    carries the scrubbed upstream error text of the latest run, which is
+     *    for administrators;
+     *  - enabled = the scheduled sync is switched on (sync_enabled): a sync
+     *    disabled on purpose must not show a permanent "last successful run N
+     *    days ago". The guards are NOT affected by this: they keep asking the
+     *    runs table (after a pause longer than the staleness window, or after
+     *    a failed / aborted previous run, the first run after re-enabling
+     *    does not sweep).
+     * Right after the upgrade to 1.3.0 it shows "no completed run has been
+     * recorded yet" until the first cron run has completed. Never throws.
+     */
+    public static function runHealthBanner(): string
+    {
+        try {
+            return PluginDefendersyncRunhealth::banner(
+                self::RUN_JOB,
+                self::runMaxAge(),
+                'DefenderSync',
+                self::RUN_STUCK_AFTER,
+                true,
+                (bool) Session::haveRight('config', UPDATE),
+                self::isSyncEnabled()
+            );
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    /** sync_enabled straight from the config row; true when it cannot be read (the banner then errs on the side of showing). */
+    private static function isSyncEnabled(): bool
+    {
+        global $DB;
+        try {
+            foreach ($DB->request([
+                'SELECT' => ['sync_enabled'],
+                'FROM'   => 'glpi_plugin_defendersync_configs',
+                'WHERE'  => ['id' => 1],
+                'LIMIT'  => 1,
+            ]) as $row) {
+                return (bool) $row['sync_enabled'];
+            }
+        } catch (\Throwable $e) {
+            // fall through
+        }
+        return true;
+    }
+
     /**
      * Description shown in Setup > Automatic actions.
      * GLPI calls Itemtype::cronInfo($name) to build the label.
@@ -60,16 +210,54 @@ class PluginDefendersyncSync
     /**
      * GLPI cron entry point. Dispatched by CronTask as cron<CRON_NAME>().
      * Returns >0 when work was done (GLPI marks the run "done"), 0 otherwise.
+     *
+     * Return contract unchanged since before 1.3.0: 1 when at least one item
+     * was synced, 0 otherwise. That includes a failed or aborted run: those are
+     * recorded in glpi_plugin_defendersync_runs and shown by the banner.
+     * PluginDefendersyncRunhealth::cronReturn() would answer -1 for them; it is
+     * deliberately not adopted: a negative return may be counted as a task
+     * error by GLPI 12 (which disables a task after 5), an open question not
+     * verified live. run() never throws past this callback.
      */
     public static function cronSync(CronTask $task): int
     {
-        $volume = self::run();
+        try {
+            $volume = self::run();
+        } catch (\Throwable $e) {
+            self::log('Cron run FAILED outside the run record: ' . get_class($e) . ': ' . self::trimError($e->getMessage()));
+            $volume = 0;
+        }
         $task->addVolume($volume);
         return $volume > 0 ? 1 : 0;
     }
 
     /**
      * Sync every enabled itemtype. Returns the number of items processed.
+     *
+     * One run-health row per call (job 'sync'): begin() once the run can
+     * really start, finish() on every path after that, exceptions included.
+     * The early returns (sync disabled, not configured, no itemtype) happen
+     * BEFORE begin(), so they record nothing.
+     *
+     * Cursor rule (batched mode only; unbatched runs have no cursor): the
+     * batching cursor / active itemtype is HELD only for an 'aborted' run
+     * (circuit breaker), a permanent auth failure and an unexpected error
+     * outside the per-item loop. Every other outcome ADVANCES it: 'success',
+     * 'partial', and a 'failed' run produced by per-item failures alone (every
+     * item of the batch failed, no exception: the run is still recorded as
+     * failed, but a batch whose items fail every night must not stay stuck).
+     * The stall counter next to the cursor moves ONLY for a circuit-breaker
+     * abort: after STALL_LIMIT aborts in a row on the same item, that item is
+     * parked for one pass (counted in `skipped`, logged) so one poison item
+     * cannot stall the sync forever. A permanent auth failure never moves it
+     * (systemic), a parked item keeps its record until a run succeeds, and it
+     * is cleared only by a success / partial run.
+     *
+     * Before 1.3.0 the cursor was saved on every path and a per-item failure
+     * never stopped a run; a run could neither abort nor fail as a whole.
+     *
+     * A batch where every item was parked (processed 0, failed 0, skipped > 0)
+     * is recorded as 'partial', not 'success': nothing was synced.
      */
     public static function run(): int
     {
@@ -79,6 +267,15 @@ class PluginDefendersyncSync
         // GLPI scheduler is not invoking cronSync() at all (cron mode / setup),
         // as opposed to running but finding nothing to sync.
         self::log('Cron run started.');
+
+        self::$runMaxAgeCache      = null;
+        self::$guardSkippedThisRun = 0;
+        self::$guardWarned         = false;
+        self::$sweepChecked        = false;
+        self::$sweepRefusal        = null;
+        self::$knownMatched        = 0;
+        self::$flipsThisRun        = 0;
+        self::$notFoundCapReason   = null;
 
         $config = PluginDefendersyncConfig::getConfig();
         if (empty($config['sync_enabled'])) {
@@ -103,87 +300,376 @@ class PluginDefendersyncSync
         // round-robining to the next configured itemtype once its fleet is
         // fully covered. With no batch size, every enabled itemtype's full
         // fleet is synced in this single run (pre-1.1.0 behavior, generalized).
-        $batch = (int) ($config['sync_batch_size'] ?? 0);
+        $batch      = (int) ($config['sync_batch_size'] ?? 0);
+        $stallItem  = trim((string) ($config['sync_stall_item'] ?? ''));
+        $stallCount = (int) ($config['sync_stall_count'] ?? 0);
 
-        $work = [];
-        if ($batch <= 0) {
-            foreach ($itemtypes as $itemtype) {
-                $work[] = [$itemtype, self::getSyncableItems($itemtype, 0, 0)];
+        $runId   = PluginDefendersyncRunhealth::begin(self::RUN_JOB, 'cron', self::RUN_STUCK_AFTER);
+        $counts  = ['processed' => 0, 'failed' => 0, 'skipped' => 0];
+        $outcome = PluginDefendersyncRunhealth::OUTCOME_FAILED;
+        $error   = '';
+
+        $work        = [];
+        $scanned     = 0;
+        $matched     = 0;
+        $current     = null;   // stall key of the item being processed
+        $stalledAt   = null;   // stall key of the item a circuit-breaker abort stopped on (the only thing that moves the stall counter)
+        $hold        = false;  // true = the cursor must not advance (abort, permanent auth failure, unexpected error)
+
+        try {
+            if ($batch <= 0) {
+                foreach ($itemtypes as $itemtype) {
+                    $work[] = [$itemtype, self::getSyncableItems($itemtype, 0, 0)];
+                }
+            } else {
+                $active = in_array($config['sync_active_itemtype'], $itemtypes, true)
+                    ? $config['sync_active_itemtype']
+                    : $itemtypes[0];
+                $cursor = (int) ($config['sync_cursor'] ?? 0);
+
+                $items = self::getSyncableItems($active, $cursor, $batch);
+                if (empty($items) && $cursor > 0) {
+                    // End of this itemtype's fleet reached on a previous run — wrap.
+                    $cursor = 0;
+                    $items  = self::getSyncableItems($active, 0, $batch);
+                }
+                $work[] = [$active, $items];
             }
-        } else {
-            $active = in_array($config['sync_active_itemtype'], $itemtypes, true)
-                ? $config['sync_active_itemtype']
-                : $itemtypes[0];
-            $cursor = (int) ($config['sync_cursor'] ?? 0);
 
-            $items = self::getSyncableItems($active, $cursor, $batch);
-            if (empty($items) && $cursor > 0) {
-                // End of this itemtype's fleet reached on a previous run — wrap.
-                $cursor = 0;
-                $items  = self::getSyncableItems($active, 0, $batch);
-            }
-            $work[] = [$active, $items];
-        }
+            self::$vulnCache = [];
 
-        self::$vulnCache = [];
-        $scanned   = 0;
-        $processed = 0;
-        $matched   = 0;
-        $failed    = 0;
+            // Reference population of the not-found write cap (counted once,
+            // from this plugin's own table, before any item is touched).
+            self::$knownMatched = self::countKnownMatched($work);
 
-        foreach ($work as [$itemtype, $items]) {
-            foreach ($items as $item) {
-                $scanned++;
-                try {
-                    $matched += self::syncItem($DB, $api, $itemtype, $item);
-                    $processed++;
-                } catch (\Throwable $e) {
-                    // Best-effort: one item's API error must not abort the run.
-                    $failed++;
-                    self::log(sprintf(
-                        'Sync failed for %s %s (#%d): %s',
-                        $itemtype,
-                        trim((string) ($item['name'] ?? '')) ?: '(unnamed)',
-                        (int) ($item['id'] ?? 0),
-                        self::trimError($e->getMessage())
-                    ));
+            foreach ($work as [$itemtype, $items]) {
+                foreach ($items as $item) {
+                    $scanned++;
+                    $key     = self::itemKey($itemtype, (int) ($item['id'] ?? 0));
+                    $current = $key;
+
+                    if ($batch > 0 && $stallCount >= self::STALL_LIMIT && $stallItem === $key) {
+                        // Poison item: the last STALL_LIMIT runs were all aborted by
+                        // the circuit breaker on it. Parked for this pass; tried
+                        // again on the next full pass (once a run has succeeded).
+                        self::log(sprintf(
+                            '%s %s (#%d) parked: %d runs in a row aborted by the circuit breaker on it. Skipped for this pass.',
+                            $itemtype,
+                            trim((string) ($item['name'] ?? '')) ?: '(unnamed)',
+                            (int) ($item['id'] ?? 0),
+                            $stallCount
+                        ));
+                        $counts['skipped']++;
+                        continue;
+                    }
+
+                    try {
+                        $matched += self::syncItem($DB, $api, $itemtype, $item, true);
+                        $counts['processed']++;
+                    } catch (PluginDefendersyncRunabortedexception | PluginDefendersyncPermanentauthexception $e) {
+                        // The breaker is open or the credentials are rejected: the
+                        // run stops here, it must not carry on item by item.
+                        throw $e;
+                    } catch (\Throwable $e) {
+                        // Best-effort: one item's API error must not abort the run.
+                        $counts['failed']++;
+                        self::log(sprintf(
+                            'Sync failed for %s %s (#%d): %s',
+                            $itemtype,
+                            trim((string) ($item['name'] ?? '')) ?: '(unnamed)',
+                            (int) ($item['id'] ?? 0),
+                            self::trimError($e->getMessage())
+                        ));
+                    }
                 }
             }
+
+            $outcome = PluginDefendersyncRunhealth::outcomeFor($counts);
+            if ($outcome === PluginDefendersyncRunhealth::OUTCOME_SUCCESS
+                && $counts['processed'] === 0 && $counts['failed'] === 0 && $counts['skipped'] > 0) {
+                // Every item of the batch was parked: nothing was synced, so this
+                // is not a clean success.
+                $outcome = PluginDefendersyncRunhealth::OUTCOME_PARTIAL;
+            }
+        } catch (PluginDefendersyncRunabortedexception $e) {
+            // Circuit breaker: Defender (or the Entra token endpoint) is
+            // unreachable. The exception skips the rest of the pass: no cursor
+            // move, and the item it stopped on counts toward the stall limit.
+            $outcome   = PluginDefendersyncRunhealth::OUTCOME_ABORTED;
+            $error     = $e->getMessage();
+            $stalledAt = $current;
+            $hold      = true;
+            self::log('Cron run ABORTED (cursor held): ' . self::trimError($error));
+        } catch (PluginDefendersyncPermanentauthexception $e) {
+            // 401 (or 403 on a list endpoint, or a rejected token request):
+            // permanent, not retried. Systemic, not the item's fault: the
+            // cursor is held but the stall counter does NOT move.
+            $outcome = PluginDefendersyncRunhealth::OUTCOME_FAILED;
+            $error   = $e->getMessage();
+            $hold    = true;
+            self::log('Cron run FAILED (cursor held): ' . self::trimError($error));
+        } catch (\Throwable $e) {
+            $outcome = PluginDefendersyncRunhealth::OUTCOME_FAILED;
+            $error   = get_class($e) . ': ' . $e->getMessage();
+            $hold    = true;
+            self::log('Cron run FAILED unexpectedly (cursor held): ' . self::trimError($error));
         }
 
-        self::purgeRemediated($DB);
-
-        // Persist the batching cursor/active-itemtype; a no-op reset to the
-        // first enabled itemtype when batching is off.
-        if ($batch > 0) {
-            [$activeItemtype, $activeItems] = $work[0];
-            $passDone  = count($activeItems) < $batch;
-            $newCursor = $passDone ? 0 : (int) (end($activeItems)['id'] ?? 0);
-            $newActive = $passDone ? self::nextItemtype($itemtypes, $activeItemtype) : $activeItemtype;
-            self::saveCursor($newActive, $newCursor);
-
-            self::log(sprintf(
-                'Cron run finished (%s): %d item(s) scanned, %d matched a Defender machine, %d failed.%s',
-                $activeItemtype,
-                $scanned,
-                $matched,
-                $failed,
-                $passDone
-                    ? sprintf(' Batch of %d; full pass complete, next run continues with %s.', $batch, $newActive)
-                    : sprintf(' Batch of %d; next run resumes after #%d.', $batch, $newCursor)
-            ));
-        } else {
-            self::saveCursor($itemtypes[0], 0);
-            self::log(sprintf(
-                'Cron run finished: %d item(s) scanned across %s, %d matched a Defender machine, %d failed.',
-                $scanned,
-                implode(', ', $itemtypes),
-                $matched,
-                $failed
-            ));
+        // Retention purge, on the normal path only, in its own guard: a failing
+        // purge is logged and can never turn the pass into 'failed' or hold the cursor.
+        if (!$hold) {
+            try {
+                self::purgeRemediated($DB);
+            } catch (\Throwable $e) {
+                self::log('Retention purge failed (run outcome unaffected): ' . get_class($e) . ': ' . self::trimError($e->getMessage()));
+            }
         }
 
-        return $processed;
+        $guardNote = self::$guardSkippedThisRun > 0
+            ? sprintf(' %d item(s) had a remediation / not-found write skipped by the run-health or not-found guard.', self::$guardSkippedThisRun)
+            : '';
+        $advance = !$hold && in_array($outcome, [
+            PluginDefendersyncRunhealth::OUTCOME_SUCCESS,
+            PluginDefendersyncRunhealth::OUTCOME_PARTIAL,
+            PluginDefendersyncRunhealth::OUTCOME_FAILED,   // per-item failures alone (no exception): advances, still recorded as failed
+        ], true);
+        // Only a run that produced something clears the stall record; an advancing all-items-failed run keeps it.
+        $clearStall = $advance && $outcome !== PluginDefendersyncRunhealth::OUTCOME_FAILED;
+
+        // Persist the batching cursor / stall counter. Wrapped: whatever
+        // happens here, finish() below must still close the run record.
+        try {
+            if ($batch > 0 && $work !== []) {
+                [$activeItemtype, $activeItems] = $work[0];
+
+                if ($advance) {
+                    $passDone  = count($activeItems) < $batch;
+                    $newCursor = $passDone ? 0 : (int) (end($activeItems)['id'] ?? 0);
+                    $newActive = $passDone ? self::nextItemtype($itemtypes, $activeItemtype) : $activeItemtype;
+                    self::saveCursor($newActive, $newCursor, $clearStall);
+
+                    $cursorNote = $passDone
+                        ? sprintf(' Batch of %d; cursor advanced (run %s), full pass complete, next run continues with %s.', $batch, $outcome, $newActive)
+                        : sprintf(' Batch of %d; cursor advanced (run %s), next run resumes after #%d.', $batch, $outcome, $newCursor);
+                } else {
+                    // Held: abort, permanent auth failure or unexpected error.
+                    // Only a circuit-breaker abort moves the stall counter.
+                    if ($stalledAt !== null) {
+                        self::saveStall($stalledAt, $stallItem, $stallCount);
+                    }
+                    $cursorNote = sprintf(
+                        ' Batch of %d; cursor HELD (run %s)%s.',
+                        $batch,
+                        $outcome,
+                        $stalledAt !== null ? ', stalled on ' . $stalledAt : ''
+                    );
+                }
+
+                self::log(sprintf(
+                    'Cron run finished (%s): %d item(s) scanned, %d matched a Defender machine, %d failed.%s Outcome: %s.%s',
+                    $activeItemtype,
+                    $scanned,
+                    $matched,
+                    $counts['failed'],
+                    $cursorNote,
+                    $outcome,
+                    $guardNote
+                ));
+            } else {
+                // No batching: no cursor to speak of; keep resetting it as before after a completed pass.
+                if ($batch <= 0 && $advance) {
+                    self::saveCursor($itemtypes[0], 0);
+                }
+                self::log(sprintf(
+                    'Cron run finished: %d item(s) scanned across %s, %d matched a Defender machine, %d failed. Outcome: %s.%s',
+                    $scanned,
+                    implode(', ', $itemtypes),
+                    $matched,
+                    $counts['failed'],
+                    $outcome,
+                    $guardNote
+                ));
+            }
+        } catch (\Throwable $e) {
+            self::log('Cursor / stall counter update failed: ' . get_class($e) . ': ' . self::trimError($e->getMessage()));
+        }
+
+        PluginDefendersyncRunhealth::finish($runId, $outcome, $counts, $error);
+        // Retention (90 days, each job's newest run and newest success are kept).
+        // finish() also prunes on every 25th run id, but that is not tied to the
+        // cron cadence; this makes it deterministic. Never throws.
+        PluginDefendersyncRunhealth::prune();
+
+        // Approval-queue claims stuck in "processing" go to needs_attention for
+        // a human (the review queue is parked, so this is normally a no-op).
+        try {
+            PluginDefendersyncReview::flagStuck();
+        } catch (\Throwable $e) {
+            // never fails the run
+        }
+
+        return $counts['processed'];
+    }
+
+    /** Stall-counter key of one item: "<itemtype>#<id>". */
+    private static function itemKey(string $itemtype, int $itemsId): string
+    {
+        return $itemtype . '#' . $itemsId;
+    }
+
+    /**
+     * Gate for the per-item remediation / not-found sweeps of one cron pass
+     * (markUnmatched, the stale-machine-row delete, sweepRemediated). An
+     * ADDITIONAL gate on top of the existing logic: the circuit breaker did not
+     * trip, and the 'sync' job has a fresh recorded success and its previous
+     * run did not fail, abort or stay running (a previous 'partial' run does
+     * not block: one permanently failing item must not block every per-item
+     * sweep forever). The "list read to its end" condition is implicit: the API
+     * client throws on a truncated or malformed list, and a sweep only runs
+     * after every list of its item was read. The very first run after the
+     * upgrade has no recorded success, so it never sweeps.
+     *
+     * The health verdict does not change within a run (the run's own row is
+     * ignored), so it is computed once per run() and cached; the breaker is
+     * re-checked on every call. A refusal is logged in full once per run, then
+     * only counted (it goes into the run's summary line).
+     */
+    private static function runSweepAllowed(PluginDefendersyncDefenderapi $api): bool
+    {
+        if (!$api->tripped()) {
+            if (!self::$sweepChecked) {
+                // Fail closed: the verdict is cached only once it is known, and
+                // any error while computing it is a refusal, never a pass.
+                try {
+                    PluginDefendersyncDestructiveguard::assertRunHealthy(
+                        self::RUN_JOB,
+                        self::runMaxAge(),
+                        true,
+                        true,
+                        self::RUN_STUCK_AFTER
+                    );
+                } catch (\DomainException $e) {
+                    self::$sweepRefusal = self::trimError($e->getMessage());
+                } catch (\Throwable $e) {
+                    self::$sweepRefusal = 'health check unavailable: ' . get_class($e);
+                }
+                self::$sweepChecked = true;
+            }
+            if (self::$sweepRefusal === null) {
+                return true;
+            }
+        }
+
+        self::$guardSkippedThisRun++;
+        if (!self::$guardWarned) {
+            self::$guardWarned = true;
+            self::log('[guard] remediation / not-found sweeps skipped: '
+                . ($api->tripped() ? 'the circuit breaker is open' : (string) self::$sweepRefusal)
+                . ' (further skips in this run are counted, not logged one by one)');
+        }
+        return false;
+    }
+
+    /**
+     * Number of distinct items among this run's item ids that currently have a
+     * REAL machine row (defender_machine_id <> ''), counted from the plugin's
+     * own assets table: the not-found cap's reference population. The id list
+     * is chunked for the IN. On any error it returns 0, which makes the cap
+     * refuse every flip (fail closed; self-heals on the next run).
+     *
+     * @param array<int,array{0:string,1:array<int,array>}> $work [itemtype, items] pairs of this run
+     */
+    private static function countKnownMatched(array $work): int
+    {
+        global $DB;
+
+        try {
+            $known = [];
+            foreach ($work as [$itemtype, $items]) {
+                $ids = [];
+                foreach ($items as $item) {
+                    $id = (int) ($item['id'] ?? 0);
+                    if ($id > 0) {
+                        $ids[] = $id;
+                    }
+                }
+                foreach (array_chunk($ids, 500) as $chunk) {
+                    foreach ($DB->request([
+                        'SELECT' => ['items_id'],
+                        'FROM'   => 'glpi_plugin_defendersync_assets',
+                        'WHERE'  => [
+                            'itemtype' => $itemtype,
+                            'items_id' => $chunk,
+                            'NOT'      => ['defender_machine_id' => ''],
+                        ],
+                    ]) as $row) {
+                        $known[$itemtype . '#' . (int) $row['items_id']] = true;
+                    }
+                }
+            }
+            return count($known);
+        } catch (\Throwable $e) {
+            self::log('[guard] could not count the matched items (' . get_class($e) . '); not-found writes will be refused this run.');
+            return 0;
+        }
+    }
+
+    /**
+     * Not-found write cap, cron pass only (the caller has already passed
+     * runSweepAllowed()). A wrong-but-valid EMPTY answer to the hostname
+     * search ({"value":[]}) is indistinguishable from "no such machine", and
+     * would otherwise flip every matched item of the fleet to "unmatched" in
+     * one night. An item that never matched needs no cap (its placeholder row
+     * is only refreshed). For an item that currently holds a real machine row,
+     * the flips of this run are counted and checked against the known matched
+     * population (ratioGuard: 25%, from 5 flips up, never the whole
+     * population). Once tripped it stays tripped for the rest of the run: the
+     * not-found write and the stale-machine-row delete are skipped, counted in
+     * guardSkippedThisRun, and ONE line is logged. Flips already written
+     * before the cap tripped are not rolled back (the next healthy run
+     * re-matches them). A manual "Sync now" never reaches this.
+     */
+    private static function notFoundWriteAllowed($DB, string $itemtype, int $itemsId): bool
+    {
+        if (self::$notFoundCapReason !== null) {
+            self::$guardSkippedThisRun++;
+            return false;
+        }
+
+        $hasRealRow = false;
+        foreach ($DB->request([
+            'SELECT' => ['id'],
+            'FROM'   => 'glpi_plugin_defendersync_assets',
+            'WHERE'  => [
+                'itemtype' => $itemtype,
+                'items_id' => $itemsId,
+                'NOT'      => ['defender_machine_id' => ''],
+            ],
+            'LIMIT'  => 1,
+        ]) as $row) {
+            $hasRealRow = true;
+        }
+        if (!$hasRealRow) {
+            return true;
+        }
+
+        self::$flipsThisRun++;
+        $reason = PluginDefendersyncDestructiveguard::ratioGuard(
+            self::$flipsThisRun,
+            self::$knownMatched,
+            self::NOTFOUND_MAX_RATIO,
+            self::NOTFOUND_MIN_FLIPS,
+            true
+        );
+        if ($reason === null) {
+            return true;
+        }
+
+        self::$notFoundCapReason = $reason;
+        self::$guardSkippedThisRun++;
+        self::log('[guard] not-found writes capped: ' . $reason
+            . ' (further not-found writes in this run are skipped and counted, not logged one by one)');
+        return false;
     }
 
     /**
@@ -214,16 +700,65 @@ class PluginDefendersyncSync
     }
 
     /**
-     * Persist the batching cursor and which itemtype it refers to.
+     * Persist the batching cursor and which itemtype it refers to. Called after
+     * a pass that advances ('success', 'partial', or 'failed' by per-item
+     * failures alone). $clearStall is true only for a pass that produced
+     * something ('success' / 'partial'): it then also clears the stall
+     * counter, so a park lasts until a run succeeds.
      */
-    private static function saveCursor(string $itemtype, int $cursor): void
+    private static function saveCursor(string $itemtype, int $cursor, bool $clearStall = true): void
     {
         global $DB;
 
-        $DB->update('glpi_plugin_defendersync_configs', [
+        $values = [
             'sync_active_itemtype' => $itemtype,
             'sync_cursor'          => $cursor,
+        ];
+        if ($clearStall && self::stallColumnsExist()) {
+            $values['sync_stall_item']  = '';
+            $values['sync_stall_count'] = 0;
+        }
+
+        $DB->update('glpi_plugin_defendersync_configs', $values, ['id' => 1]);
+    }
+
+    /**
+     * Move the stall counter next to the (held) cursor: a circuit-breaker abort
+     * stopped on $key. Same item as last time = count + 1, a different one
+     * starts at 1, EXCEPT while a park is active (the stored item reached
+     * STALL_LIMIT): that record stays until a run succeeds, it is never
+     * replaced by a different item.
+     */
+    private static function saveStall(string $key, string $previousItem, int $previousCount): void
+    {
+        global $DB;
+
+        if (!self::stallColumnsExist()) {
+            return;
+        }
+        if ($previousItem !== '' && $previousItem !== $key && $previousCount >= self::STALL_LIMIT) {
+            return;
+        }
+
+        $DB->update('glpi_plugin_defendersync_configs', [
+            'sync_stall_item'  => mb_substr($key, 0, 120),
+            'sync_stall_count' => $previousItem === $key ? $previousCount + 1 : 1,
         ], ['id' => 1]);
+    }
+
+    /** True when the 1.3.0 stall-counter columns exist (the upgrade ran); cached per process. */
+    private static function stallColumnsExist(): bool
+    {
+        global $DB;
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool) $DB->fieldExists('glpi_plugin_defendersync_configs', 'sync_stall_count');
+            } catch (\Throwable $e) {
+                return false;
+            }
+        }
+        return $exists;
     }
 
     /**
@@ -238,7 +773,7 @@ class PluginDefendersyncSync
             'status' => 'remediated',
             ['last_seen' => ['<', $cutoff]],
         ]);
-        $purged = (int) $DB->affectedRows();
+        $purged = PluginDefendersyncDestructiveguard::affectedRows();   // read right after the delete
         if ($purged > 0) {
             self::log(sprintf('Purged %d remediated finding(s) older than %d days.', $purged, self::RETENTION_DAYS));
         }
@@ -259,8 +794,18 @@ class PluginDefendersyncSync
      * Security tab). Same code path as the cron, scoped to one item. Returns
      * the number of Defender machines matched/synced.
      *
+     * Interactive: one HTTP attempt per call (max_attempts 1), so a retry plus
+     * the timeout cannot add up beyond the request's time limit. It is recorded
+     * in the runs table under its OWN job, 'sync_item' (trigger 'manual'),
+     * never under the cron job 'sync'. The run-health guard is not applied to
+     * the per-item sweeps it can still make (an event-driven single-item
+     * refresh, not a run-driven sweep): what protects it is that a non-JSON,
+     * wrong-shape or truncated answer is a failure, never an empty list.
+     *
      * @throws RuntimeException when the plugin is unconfigured, the itemtype
-     *                          isn't supported, or the item does not exist.
+     *                          isn't supported, the item does not exist, or the
+     *                          Defender calls fail (a breaker trip or a
+     *                          rejected credential included).
      */
     public static function syncOne(string $itemtype, int $itemsId): int
     {
@@ -270,7 +815,7 @@ class PluginDefendersyncSync
             throw new RuntimeException(sprintf(__('Unsupported itemtype: %s', 'defendersync'), $itemtype));
         }
 
-        $api = self::buildApi();
+        $api = self::buildApi(['max_attempts' => 1]);
         if ($api === null) {
             throw new RuntimeException(__('DefenderSync is not configured', 'defendersync'));
         }
@@ -287,13 +832,39 @@ class PluginDefendersyncSync
         }
 
         self::log(sprintf('Manual sync requested for %s %s.', $itemtype, $item['name'] ?? ('#' . $itemsId)));
-        return self::syncItem($DB, $api, $itemtype, $item);
+
+        $runId  = PluginDefendersyncRunhealth::begin(self::RUN_JOB_ITEM, 'manual', self::RUN_STUCK_AFTER);
+        $counts = ['processed' => 0, 'failed' => 0, 'skipped' => 0];
+
+        try {
+            $matched = self::syncItem($DB, $api, $itemtype, $item);
+        } catch (PluginDefendersyncRunabortedexception $e) {
+            $counts['failed'] = 1;
+            PluginDefendersyncRunhealth::finish($runId, PluginDefendersyncRunhealth::OUTCOME_ABORTED, $counts, $e->getMessage());
+            self::log(sprintf('Manual sync of %s #%d ABORTED: %s', $itemtype, $itemsId, self::trimError($e->getMessage())));
+            throw $e;
+        } catch (\Throwable $e) {
+            $counts['failed'] = 1;
+            PluginDefendersyncRunhealth::finish($runId, PluginDefendersyncRunhealth::OUTCOME_FAILED, $counts, $e->getMessage());
+            self::log(sprintf('Manual sync of %s #%d FAILED: %s: %s', $itemtype, $itemsId, get_class($e), self::trimError($e->getMessage())));
+            throw $e;
+        }
+
+        $counts['processed'] = 1;
+        PluginDefendersyncRunhealth::finish($runId, PluginDefendersyncRunhealth::OUTCOME_SUCCESS, $counts);
+
+        return $matched;
     }
 
     /**
      * Build the API client from the stored config, or null when unconfigured.
+     * One client (and so one circuit breaker) per run: the cron builds it
+     * once per run(), "Sync now" once per click. Timeouts are passed by the
+     * client's own defaults (CONNECT_TIMEOUT / TIMEOUT).
+     *
+     * @param array<string,mixed> $httpOptions Overrides for the resilient HTTP client; interactive callers pass ['max_attempts' => 1].
      */
-    private static function buildApi(): ?PluginDefendersyncDefenderapi
+    private static function buildApi(array $httpOptions = []): ?PluginDefendersyncDefenderapi
     {
         $config = PluginDefendersyncConfig::getConfig();
         if (!PluginDefendersyncConfig::isConfigured($config)) {
@@ -305,7 +876,11 @@ class PluginDefendersyncSync
             $config['tenant_id'],
             $config['client_id'],
             $config['client_secret'],
-            (bool) ($config['ssl_verify'] ?? true)
+            (bool) ($config['ssl_verify'] ?? true),
+            $httpOptions + [
+                'connect_timeout' => PluginDefendersyncDefenderapi::CONNECT_TIMEOUT,
+                'timeout'         => PluginDefendersyncDefenderapi::TIMEOUT,
+            ]
         );
     }
 
@@ -313,8 +888,16 @@ class PluginDefendersyncSync
      * Sync one item (Computer or NetworkEquipment row). Returns the number of
      * Defender machines matched/synced for it (0 when no machine matched the
      * hostname).
+     *
+     * $runDriven is true only for the cron pass: its remediation / not-found
+     * sweeps (markUnmatched, the stale-machine-row delete, sweepRemediated) are
+     * then additionally gated by runSweepAllowed() (and the not-found write by
+     * notFoundWriteAllowed(), which also stops the stale-machine-row delete
+     * once it tripped). A manual "Sync now" is an
+     * event-driven single-item refresh with no run to be healthy, and is not
+     * gated (see syncOne()).
      */
-    private static function syncItem($DB, PluginDefendersyncDefenderapi $api, string $itemtype, array $item): int
+    private static function syncItem($DB, PluginDefendersyncDefenderapi $api, string $itemtype, array $item, bool $runDriven = false): int
     {
         $itemsId   = (int) ($item['id'] ?? 0);
         $itemName  = trim((string) ($item['name'] ?? ''));
@@ -341,17 +924,35 @@ class PluginDefendersyncSync
             ));
             // Record the miss so the UI can say "checked, no match" (with a
             // date) instead of being indistinguishable from "never synced".
-            self::markUnmatched($DB, $itemtype, $itemsId);
+            // A "not found" write: in the cron pass it needs the run-health gate
+            // AND the not-found cap (a wrong empty answer must not unmatch the fleet).
+            if (!$runDriven
+                || (self::runSweepAllowed($api) && self::notFoundWriteAllowed($DB, $itemtype, $itemsId))) {
+                self::markUnmatched($DB, $itemtype, $itemsId);
+            }
             return 0;
+        }
+
+        // One verdict per item for the cron pass; always allowed for "Sync now".
+        $sweepAllowed = !$runDriven || self::runSweepAllowed($api);
+
+        // Once the not-found cap tripped in this run, the source is not trusted
+        // for the rest of it: the stale-machine-row delete is skipped too.
+        $staleRowDeleteAllowed = $sweepAllowed;
+        if ($sweepAllowed && $runDriven && self::$notFoundCapReason !== null) {
+            $staleRowDeleteAllowed = false;
+            self::$guardSkippedThisRun++;
         }
 
         // Drop the unmatched placeholder and any machine rows whose Defender id
         // no longer matches (renamed host, stale match) in one shot.
-        $DB->delete('glpi_plugin_defendersync_assets', [
-            'itemtype' => $itemtype,
-            'items_id' => $itemsId,
-            'NOT'      => ['defender_machine_id' => array_map('strval', $machineIds)],
-        ]);
+        if ($staleRowDeleteAllowed) {
+            $DB->delete('glpi_plugin_defendersync_assets', [
+                'itemtype' => $itemtype,
+                'items_id' => $itemsId,
+                'NOT'      => ['defender_machine_id' => array_map('strval', $machineIds)],
+            ]);
+        }
 
         // Multiple Defender machines for one hostname → flag every row ambiguous.
         $matchStatus = count($machineIds) > 1 ? 'ambiguous' : 'matched';
@@ -379,8 +980,12 @@ class PluginDefendersyncSync
         }
 
         // Findings present on an earlier sync but absent now → remediated
-        // (kept as history, never deleted).
-        self::sweepRemediated($DB, $itemtype, $itemsId, array_keys($seenItems));
+        // (kept as history, never deleted). Reached only after every list of
+        // this item was read completely (a truncated or malformed answer throws
+        // before this point); in the cron pass also behind the run-health gate.
+        if ($sweepAllowed) {
+            self::sweepRemediated($DB, $itemtype, $itemsId, array_keys($seenItems));
+        }
 
         self::log(sprintf(
             'Synced %s %s: %d machine(s), %d finding(s).',
@@ -633,6 +1238,10 @@ class PluginDefendersyncSync
                 $out[$cve] = mb_strlen($joined) > 8000 ? mb_substr($joined, 0, 8000) . '…' : $joined;
             }
             return $out;
+        } catch (PluginDefendersyncRunabortedexception | PluginDefendersyncPermanentauthexception $e) {
+            // An open breaker or a rejected token is not "evidence is optional":
+            // it stops the run (the item must not carry on with empty proofs).
+            throw $e;
         } catch (\Throwable $e) {
             self::log(
                 'Evidence lookup failed for machine ' . $machineId . ': ' . self::trimError($e->getMessage())

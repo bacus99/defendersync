@@ -18,6 +18,15 @@
  *             shown as "secure" — it's "unknown" (grey). (The ServiceNow
  *             unmatched-CI trap.)
  *   - array → the item IS matched; counts may all be zero (genuinely clean).
+ *
+ * Additive keys on every array (since 1.3.0, PluginDefendersyncRunhealth::decorate();
+ * existing keys are never overwritten): synced_at = finish time of the last
+ * successful cron sync (GLPI-side, not the Defender timestamp; null = none
+ * recorded), stale = true when that sync is older than the staleness window,
+ * missing, or the runs table is unreadable, state = the run-health state
+ * (fresh, stale, failing, interrupted, never, unknown). A null answer carries
+ * none of them: read sourceHealth() for the source-level equivalent.
+ * Consumers read the new keys behind isset().
  */
 class PluginDefendersyncExposure
 {
@@ -107,7 +116,22 @@ class PluginDefendersyncExposure
             $out['match_status'] = 'unmatched';  // checked, no Defender match
         }
 
-        return $out;
+        // Additive keys synced_at / stale / state (existing keys win, null stays null).
+        return PluginDefendersyncRunhealth::decorate($out, PluginDefendersyncSync::RUN_JOB, PluginDefendersyncSync::runMaxAge());
+    }
+
+    /**
+     * Source-level health of the cron sync, independent of any item: the
+     * synced_at / stale / state keys documented on the class. Consumers use it
+     * for items whose forItem() answer is null ("never checked"), where there
+     * is no array to carry the keys. Read from the runs table only, never
+     * throws, never calls the Defender API.
+     *
+     * @return array{synced_at:?string,stale:bool,state:string}
+     */
+    public static function sourceHealth(): array
+    {
+        return PluginDefendersyncRunhealth::exposure(PluginDefendersyncSync::RUN_JOB, PluginDefendersyncSync::runMaxAge());
     }
 
     /**

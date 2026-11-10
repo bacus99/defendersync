@@ -53,7 +53,8 @@ try {
         $tenantId,
         $clientId,
         $clientSecret,
-        !empty($_POST['ssl_verify'])
+        !empty($_POST['ssl_verify']),
+        ['max_attempts' => 1]   // interactive: one HTTP attempt per call, a retry must not stack on the timeout
     );
 
     $api->validateAccess();

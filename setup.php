@@ -6,13 +6,13 @@
  * recycled/purged in GLPI, and syncs per-machine vulnerability findings from
  * the Defender API via a daily cron.
  *
- * @version 1.0.0
+ * @version 1.3.0
  * @license GPL-3.0-or-later
  */
 
 use Glpi\Plugin\Hooks;
 
-define('PLUGIN_DEFENDERSYNC_VERSION',          '1.2.0');
+define('PLUGIN_DEFENDERSYNC_VERSION',          '1.3.0');
 define('PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION', '11.0.0');
 define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.99.99');
 
@@ -115,6 +115,14 @@ function plugin_init_defendersync(): void
             'PluginDefendersyncProfile'          => __DIR__ . '/inc/profile.class.php',
             'PluginDefendersyncExposure'         => __DIR__ . '/inc/exposure.class.php',
             'PluginDefendersyncVulnerability'    => __DIR__ . '/inc/vulnerability.class.php',
+            // Sync-resilience helpers (copies of GLPI-Shared/templates/sync-resilience,
+            // template version 1.2.0). The four HTTP classes live in one file.
+            'PluginDefendersyncRunhealth'              => __DIR__ . '/inc/runhealth.class.php',
+            'PluginDefendersyncResilienthttp'          => __DIR__ . '/inc/resilienthttp.class.php',
+            'PluginDefendersyncResilienthttpresponse'  => __DIR__ . '/inc/resilienthttp.class.php',
+            'PluginDefendersyncRunabortedexception'    => __DIR__ . '/inc/resilienthttp.class.php',
+            'PluginDefendersyncPermanentauthexception' => __DIR__ . '/inc/resilienthttp.class.php',
+            'PluginDefendersyncDestructiveguard'       => __DIR__ . '/inc/destructiveguard.class.php',
         ];
         if (isset($map[$class])) {
             require_once $map[$class];

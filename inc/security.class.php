@@ -90,6 +90,10 @@ class PluginDefendersyncSecurity extends CommonGLPI
 
         echo '<div class="container-fluid mt-2">';
 
+        // Run-health banner (escaped inside the helper): the sync's last
+        // successful run is stale, or its latest run failed / was aborted.
+        echo PluginDefendersyncSync::runHealthBanner();
+
         // "Sync now" — explicit on-demand refresh from the Defender API.
         echo '<div class="d-flex justify-content-end mb-2">';
         echo self::syncNowButton($itemtype, $itemsId);

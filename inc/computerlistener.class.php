@@ -90,7 +90,8 @@ class PluginDefendersyncComputerlistener
             $config['tenant_id'],
             $config['client_id'],
             $config['client_secret'],
-            (bool) ($config['ssl_verify'] ?? true)
+            (bool) ($config['ssl_verify'] ?? true),
+            ['max_attempts' => 1]   // runs inside a GLPI recycle / purge request: no retry on top of the timeout
         );
 
         try {

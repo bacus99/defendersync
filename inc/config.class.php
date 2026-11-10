@@ -187,8 +187,10 @@ class PluginDefendersyncConfig extends CommonDBTM
         }
 
         $config      = self::getConfig();
+        // Pending approvals, claims in progress and approvals that failed or
+        // were interrupted (needs_attention): the last two must stay visible.
         $reviewItems = PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED
-            ? PluginDefendersyncReview::getPending()
+            ? PluginDefendersyncReview::getActionable()
             : [];
         $uid = 'defendersync-cfg-' . mt_rand();
 
@@ -210,6 +212,9 @@ class PluginDefendersyncConfig extends CommonDBTM
                 </h3>
             </div>
             <div class="card-body">
+
+                <?php // Run-health banner (escaped inside the helper): the last successful run is stale, or the latest run failed / was aborted. ?>
+                <?= PluginDefendersyncSync::runHealthBanner() ?>
 
                 <div class="mb-3">
                     <label class="form-label"><?= __('API URL', 'defendersync') ?></label>
@@ -341,9 +346,16 @@ class PluginDefendersyncConfig extends CommonDBTM
             <?php if (!empty($reviewItems)) : ?>
             <div class="card-body border-top">
                 <h4 class="h5 mb-3"><?= __('Pending approvals', 'defendersync') ?></h4>
+                <?php $attention = PluginDefendersyncReview::attentionCount(); ?>
+                <?php if ($attention > 0) : ?>
+                    <div class="alert alert-warning py-2" role="alert">
+                        <?= htmlspecialchars(sprintf(__('%d offboarding approval(s) in progress or needing attention.', 'defendersync'), $attention)) ?>
+                    </div>
+                <?php endif; ?>
                 <div class="list-group">
                     <input type="hidden" id="<?= $uid ?>_review_csrf" value="<?= Session::getNewCSRFToken() ?>">
                     <?php foreach ($reviewItems as $item) : ?>
+                        <?php $reviewStatus = (string) ($item['status'] ?? 'pending'); ?>
                         <div class="list-group-item d-flex justify-content-between align-items-start gap-3">
                             <div>
                                 <div class="fw-semibold"><?= htmlspecialchars($item['computer_name']) ?></div>
@@ -351,8 +363,19 @@ class PluginDefendersyncConfig extends CommonDBTM
                                 <?php if (!empty($item['machine_ids'])) : ?>
                                     <div class="small text-muted">IDs: <?= htmlspecialchars(implode(', ', $item['machine_ids'])) ?></div>
                                 <?php endif; ?>
+                                <?php if ($reviewStatus === 'processing') : ?>
+                                    <div class="small text-warning"><?= __('Offboarding in progress. If it stays here for more than 30 minutes it moves to "needs attention".', 'defendersync') ?></div>
+                                <?php elseif ($reviewStatus === 'needs_attention') : ?>
+                                    <div class="small text-danger">
+                                        <?= __('Needs attention: the offboarding failed or was interrupted. Check the Defender console before retrying.', 'defendersync') ?>
+                                        <?php if (($item['result'] ?? '') !== '') : ?>
+                                            <br><?= htmlspecialchars((string) $item['result']) ?>
+                                        <?php endif; ?>
+                                    </div>
+                                <?php endif; ?>
                             </div>
                             <div class="btn-group btn-group-sm">
+                                <?php if ($reviewStatus === 'pending') : ?>
                                 <button type="button"
                                         class="btn btn-success review-action"
                                         data-review-action="approve"
@@ -365,6 +388,20 @@ class PluginDefendersyncConfig extends CommonDBTM
                                         data-review-id="<?= (int) $item['id'] ?>">
                                     <?= __('Reject', 'defendersync') ?>
                                 </button>
+                                <?php elseif ($reviewStatus === 'needs_attention') : ?>
+                                <button type="button"
+                                        class="btn btn-outline-primary review-action"
+                                        data-review-action="retry"
+                                        data-review-id="<?= (int) $item['id'] ?>">
+                                    <?= __('Retry', 'defendersync') ?>
+                                </button>
+                                <button type="button"
+                                        class="btn btn-outline-secondary review-action"
+                                        data-review-action="dismiss"
+                                        data-review-id="<?= (int) $item['id'] ?>">
+                                    <?= __('Dismiss', 'defendersync') ?>
+                                </button>
+                                <?php endif; ?>
                             </div>
                         </div>
                     <?php endforeach; ?>

@@ -50,4 +50,22 @@ $lang['defendersync'] = [
     'Affected items (%d)'                             => 'Éléments affectés (%d)',
     'No item is currently linked to this vulnerability.'
         => 'Aucun élément n\'est actuellement lié à cette vulnérabilité.',
+    // Bandeau d'etat des executions (1.3.0), onglet Securite, pages de vulnerabilites et page de configuration.
+    // Les formes plurielles ('%d minute' / '%d minutes', heures, jours) sont des appels _n() et
+    // ne peuvent pas etre exprimees dans ce tableau plat.
+    '%s: no completed run has been recorded yet.' => '%s : aucune exécution terminée n\'a encore été enregistrée.',
+    '%s: the last successful run was %s ago.' => '%s : la dernière exécution réussie date d\'il y a %s.',
+    '%s: a run started and never finished (killed or timed out).' => '%s : une exécution a démarré sans jamais se terminer (interrompue ou expirée).',
+    'Started at %s.' => 'Démarrée le %s.',
+    '%s: the latest run finished with errors (partial).' => '%s : la dernière exécution s\'est terminée avec des erreurs (partielle).',
+    '%s: the latest run was aborted.' => '%s : la dernière exécution a été interrompue.',
+    '%s: the latest run failed.' => '%s : la dernière exécution a échoué.',
+    'Last success: %s ago.' => 'Dernière réussite : il y a %s.',
+    // File d'approbation : prises en charge en cours / en echec (1.3.0), page de configuration. Le retrait est suspendu.
+    'Offboarding in progress. If it stays here for more than 30 minutes it moves to "needs attention".' => 'Retrait en cours. S\'il reste ici plus de 30 minutes, il passe à « à traiter ».',
+    'Needs attention: the offboarding failed or was interrupted. Check the Defender console before retrying.' => 'À traiter : le retrait a échoué ou a été interrompu. Vérifiez la console Defender avant de réessayer.',
+    'Retry' => 'Réessayer',
+    'Dismiss' => 'Ignorer',
+    '%d offboarding approval(s) in progress or needing attention.' => '%d approbation(s) de retrait en cours ou à traiter.',
+    'This review item was already handled or could not be claimed.' => 'Cet élément de revue a déjà été traité ou n\'a pas pu être pris en charge.',
 ];
