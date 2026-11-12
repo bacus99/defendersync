@@ -19,8 +19,9 @@
  *             unmatched-CI trap.)
  *   - array → the item IS matched; counts may all be zero (genuinely clean).
  *
- * Additive keys on every array (since 1.3.0, PluginDefendersyncRunhealth::decorate();
- * existing keys are never overwritten): synced_at = finish time of the last
+ * Additive keys on every array (since 1.3.0, merged from sourceHealth(), which
+ * uses the plugin's own 12 h stuck window and runMaxAge(); existing keys are
+ * never overwritten): synced_at = finish time of the last
  * successful cron sync (GLPI-side, not the Defender timestamp; null = none
  * recorded), stale = true when that sync is older than the staleness window,
  * missing, or the runs table is unreadable, state = the run-health state
@@ -116,8 +117,10 @@ class PluginDefendersyncExposure
             $out['match_status'] = 'unmatched';  // checked, no Defender match
         }
 
-        // Additive keys synced_at / stale / state (existing keys win, null stays null).
-        return PluginDefendersyncRunhealth::decorate($out, PluginDefendersyncSync::RUN_JOB, PluginDefendersyncSync::runMaxAge());
+        // Additive keys synced_at / stale / state ("+" keeps every existing key).
+        // Built from sourceHealth() (this plugin's own stuck window), not from
+        // Runhealth::decorate(), which hard-codes the template's 3 h one.
+        return $out + self::sourceHealth();
     }
 
     /**
@@ -131,7 +134,24 @@ class PluginDefendersyncExposure
      */
     public static function sourceHealth(): array
     {
-        return PluginDefendersyncRunhealth::exposure(PluginDefendersyncSync::RUN_JOB, PluginDefendersyncSync::runMaxAge());
+        // Built from staleness() with THIS plugin's 12 h RUN_STUCK_AFTER and
+        // runMaxAge(), not from Runhealth::exposure() / decorate(): they hard-code
+        // the template's 3 h stuck window, so a legitimately long cron pass (up to
+        // 12 h, see RUN_STUCK_AFTER) would read as "interrupted" to consumers
+        // while the banner and the guards call it healthy. The mapping below is
+        // Runhealth::exposure()'s, with the plugin's own arguments (same as
+        // nexposesync's sourceHealth()).
+        $st = PluginDefendersyncRunhealth::staleness(
+            PluginDefendersyncSync::RUN_JOB,
+            PluginDefendersyncSync::runMaxAge(),
+            PluginDefendersyncSync::RUN_STUCK_AFTER,
+            true
+        );
+        return [
+            'synced_at' => $st['last_success_at'],
+            'stale'     => $st['last_success_at'] === null || in_array($st['state'], ['unknown', 'never', 'stale'], true),
+            'state'     => $st['state'],
+        ];
     }
 
     /**

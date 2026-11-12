@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Exposure API reported a long, healthy cron pass as `interrupted`.**
+  `PluginDefendersyncExposure::forItem()` and `sourceHealth()` took their
+  `synced_at` / `stale` / `state` keys from `Runhealth::decorate()` /
+  `exposure()`, which hard-code the template's 3 h stuck window, while this
+  plugin's own window is `RUN_STUCK_AFTER` = 12 h (a pass over a large fleet can
+  take hours). A consumer such as impact360 therefore saw `state = interrupted`
+  for any run between 3 h and 12 h old, although the banner and the guards
+  called it healthy. Both now build the keys from `staleness()` with
+  `RUN_STUCK_AFTER` and `runMaxAge()`, the same as nexposesync. Key names, types
+  and the "existing keys win" rule are unchanged.
+
 ## 1.3.0 — 2026-11-10
 
 Sync resilience, following the GLPI-Shared rule `glpi-sync-resilience.md`
