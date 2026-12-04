@@ -13,24 +13,28 @@
       </short>
       <long>
          <en><![CDATA[
-DefenderSync keeps Microsoft Defender for Endpoint and the GLPI CMDB in sync.<br /><br />
-<strong>Key features:</strong><br />
-- Daily vulnerability sync: per-computer exposure, risk score and findings (CVE, severity, CVSS, exploitability, detection proof) cached locally, so GLPI pages never call Defender while rendering.<br />
-- "Defender Security" tab on Computers and a global Vulnerabilities list with a reverse view of every affected computer.<br />
-- AI agent inventory: the local AI agents and MCP servers Defender discovers on devices, read from Defender XDR through Microsoft Graph, with secrets redacted before storage and a review step for absent agents.<br />
-- Offboarding of retired computers (recycle with the uninstall plugin, or purge), gated by dry-run, a per-model opt-in and an approval queue. Disabled by default.<br />
-- Sync resilience: run history and health banner, retrying HTTP client with circuit breaker, guarded sweeps so a failed run never marks findings as remediated.<br />
+DefenderSync keeps Microsoft Defender for Endpoint and the GLPI CMDB in sync.
+
+**Key features**
+
+- Daily vulnerability sync: per-computer exposure, risk score and findings (CVE, severity, CVSS, exploitability, detection proof) cached locally, so GLPI pages never call Defender while rendering.
+- "Defender Security" tab on Computers and a global Vulnerabilities list with a reverse view of every affected computer.
+- AI agent inventory: the local AI agents and MCP servers Defender discovers on devices, read from Defender XDR through Microsoft Graph, with secrets redacted before storage and a review step for absent agents.
+- Offboarding of retired computers (recycle with the uninstall plugin, or purge), gated by dry-run, a per-model opt-in and an approval queue. Disabled by default.
+- Sync resilience: run history and health banner, retrying HTTP client with circuit breaker, guarded sweeps so a failed run never marks findings as remediated.
 - Credentials stored encrypted; two dedicated rights; read-only toward Defender except for offboarding.
          ]]></en>
          <fr><![CDATA[
-DefenderSync maintient Microsoft Defender for Endpoint et la CMDB de GLPI synchronisés.<br /><br />
-<strong>Fonctionnalités principales :</strong><br />
-- Synchronisation quotidienne des vulnérabilités : exposition par ordinateur, score de risque et constats (CVE, sévérité, CVSS, exploitabilité, preuve de détection) mis en cache localement, sans appel à Defender à l'affichage.<br />
-- Onglet « Defender Security » sur les Ordinateurs et liste globale des vulnérabilités avec vue inverse des ordinateurs concernés.<br />
-- Inventaire des agents IA : agents IA locaux et serveurs MCP découverts par Defender, lus dans Defender XDR via Microsoft Graph, secrets masqués avant stockage et étape de revue pour les agents absents.<br />
-- Retrait des ordinateurs recyclés (recyclage via le plugin uninstall, ou purge), protégé par un mode simulation, une activation par modèle et une file d'approbation. Désactivé par défaut.<br />
-- Résilience : historique des exécutions et bandeau de santé, client HTTP avec reprises et disjoncteur, nettoyages protégés pour qu'une exécution en échec ne marque jamais des constats comme corrigés.<br />
-- Identifiants chiffrés ; deux droits dédiés ; lecture seule vers Defender sauf pour le retrait.
+DefenderSync maintient Microsoft Defender for Endpoint et la CMDB de GLPI synchronisÃ©s.
+
+**FonctionnalitÃ©s principales**
+
+- Synchronisation quotidienne des vulnÃ©rabilitÃ©s : exposition par ordinateur, score de risque et constats (CVE, sÃ©vÃ©ritÃ©, CVSS, exploitabilitÃ©, preuve de dÃ©tection) mis en cache localement, sans appel Ã  Defender Ã  l'affichage.
+- Onglet Â« Defender Security Â» sur les Ordinateurs et liste globale des vulnÃ©rabilitÃ©s avec vue inverse des ordinateurs concernÃ©s.
+- Inventaire des agents IA : agents IA locaux et serveurs MCP dÃ©couverts par Defender, lus dans Defender XDR via Microsoft Graph, secrets masquÃ©s avant stockage et Ã©tape de revue pour les agents absents.
+- Retrait des ordinateurs recyclÃ©s (recyclage via le plugin uninstall, ou purge), protÃ©gÃ© par un mode simulation, une activation par modÃ¨le et une file d'approbation. DÃ©sactivÃ© par dÃ©faut.
+- RÃ©silience : historique des exÃ©cutions et bandeau de santÃ©, client HTTP avec reprises et disjoncteur, nettoyages protÃ©gÃ©s pour qu'une exÃ©cution en Ã©chec ne marque jamais des constats comme corrigÃ©s.
+- Identifiants chiffrÃ©s ; deux droits dÃ©diÃ©s ; lecture seule vers Defender sauf pour le retrait.
          ]]></fr>
       </long>
    </description>
@@ -39,6 +43,7 @@ DefenderSync maintient Microsoft Defender for Endpoint et la CMDB de GLPI synchr
    <download>https://github.com/bacus99/defendersync/releases</download>
    <issues>https://github.com/bacus99/defendersync/issues</issues>
    <readme>https://github.com/bacus99/defendersync/blob/master/README.md</readme>
+   <changelog>https://github.com/bacus99/defendersync/blob/master/CHANGELOG.md</changelog>
 
    <authors>
       <author>Christian Bernard</author>
