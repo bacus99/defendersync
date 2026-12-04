@@ -152,7 +152,11 @@ class PluginDefendersyncDefenderapi
         $matched = [];
         foreach ($machines as $machine) {
             if (!is_array($machine) || empty($machine['id'])) {
-                continue;
+                // A machine entry with no usable id is a malformed answer, not "no
+                // such machine": skipping it would make a non-empty answer read as
+                // "not found" and the caller would write an unmatched placeholder
+                // (deleting the item's real machine rows).
+                throw new \RuntimeException(self::unexpected('GET', '/api/machines', 'a returned machine has no usable id'));
             }
             $dnsName = trim((string) ($machine['computerDnsName'] ?? ''));
             if ($dnsName !== ''

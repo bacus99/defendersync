@@ -2,6 +2,174 @@
 
 ## Unreleased
 
+### Changed
+- **Detection proof and description are readable in full.** The Security tab
+  (and the proof column of the vulnerability page) cut the proof at 120 chars
+  and the description at 90, with the rest only in a hover tooltip. Both now
+  show a longer preview (200 / 240 chars) that expands inline (native
+  `<details>`, line breaks kept, preview hidden once open) to the full stored
+  text; the description keeps its MSRC / search link inside the expanded block
+  ("Advisory"). Display only: the database already held the full text (proof
+  capped at 8000 chars at sync time), no resync needed. Same change as
+  nexposesync.
+
+## 1.4.0 — 2026-11-24
+
+AI agent inventory: the local AI agents (and their MCP servers) that Defender
+for Endpoint discovers on devices, read from the Defender XDR `AgentsInfo`
+advanced hunting table through Microsoft Graph and cached in GLPI. A separate
+job with its own run health, banner, enable flag and HTTP client: the findings
+sync is not touched. Off after the upgrade, and absent marking is dry-run.
+Not run against a live GLPI or tenant when written (no local PHP): see "To
+verify live" below.
+
+### Added
+- **AI agent inventory** of local AI agents and their MCP servers, read from
+  `AgentsInfo` with ONE advanced hunting query per run
+  (`POST https://graph.microsoft.com/v1.0/security/runHuntingQuery`, last 30
+  days, KQL owned by `PluginDefendersyncAgentsync::buildQuery()`; no user or
+  config value is ever put in the query).
+  - New automatic action `AgentSync` (`PluginDefendersyncAgentsync`, daily,
+    registered Waiting / external): it does nothing (one "disabled" log line,
+    no run row) until **Enable the daily AI agent inventory sync** is ticked.
+  - Run job `agent_sync` in `glpi_plugin_defendersync_runs` (never mixed with
+    the findings job `sync`), with its own "DefenderSync AI agents" run-health
+    banner on the config section, both lists, both forms and the Computer tab.
+  - One row per Defender AgentId (one agent x one device x one account), linked
+    to a GLPI Computer by the Defender machine id (DeviceInfo join, looked up
+    in the findings sync's assets table) or else by short hostname; several
+    candidates give `ambiguous` and no link. A link is sticky: it only moves on
+    a unique match of another computer or when the linked computer is purged.
+- **UI** (right `plugin_defendersync_agent`, READ only):
+  - Assets > **AI agents** and Assets > **AI agent MCP servers** search lists
+    (default filter: present rows), an agent form (detail, device, MCP servers,
+    "Same agent on other computers") and an MCP form ("Same MCP server
+    elsewhere"). Both tables carry `entities_id` (the linked computer's
+    entity), so Search and the forms are entity-restricted.
+  - Computer > **AI agents** tab: summary tiles, present agents, their MCP
+    servers, collapsed history of agents no longer reported. "Unknown, not
+    clean" line when the computer is not matched to a Defender device. Hidden
+    when the job is disabled and the computer never had an agent row.
+  - A **local risk heuristic** "Local risk (DefenderSync)" (none / low /
+    medium / high, flags `auto_approve`, `untrusted_process`, `mcp_secret`,
+    `mcp_insecure_remote`, `mcp_present`). It is not Microsoft's risk level
+    (that one needs Microsoft 365 E7 / Agent 365). The "device has critical /
+    high Defender findings" chip is computed at render from the findings
+    cache, never stored.
+- **Exposure API** (additive, `forItem()` / `forComputer()` / `sourceHealth()`
+  / `statusLevel()` unchanged): `agentsForComputer()` (counts over present
+  agents, worst local risk, up to 10 vendors, last reported; `null` = unknown,
+  never "no agent"), `agentSourceHealth()` and `agentStatusLevel()`. The
+  `vendors` entries are endpoint-reported text: consumers must HTML-escape
+  them.
+- Right `plugin_defendersync_agent` (label "AI agent inventory"; READ granted
+  to the Super-Admin profile on install / upgrade).
+- Tables `glpi_plugin_defendersync_agents` and
+  `glpi_plugin_defendersync_agentmcps`, and 5 config columns
+  (`agent_sync_enabled` 0, `agent_absent_dry_run` 1, `agent_absent_pending`,
+  `agent_absent_pending_reason`, `agent_absent_approve_count`). All created by
+  guarded, re-runnable steps; dropped on uninstall with the `AgentSync` task.
+- Config section **AI agent inventory (Microsoft Graph)** on Setup > General >
+  DefenderSync: enable flag, dry-run flag, pending absent-marking box, a
+  **Test AI agent access** button (`ajax/agentvalidate.php`: checks the Graph
+  token, the permission, the `AgentsInfo` columns and counts the local
+  installs of the last 30 days; nothing saved) and a one-shot **Approve
+  marking N agent(s) absent once** button (`ajax/agentapprove.php`). Both
+  endpoints need the config UPDATE right.
+
+### Prerequisites
+- Microsoft Graph **application** permission `ThreatHunting.Read.All` with
+  admin consent, on the SAME app registration as the WindowsDefenderATP
+  permissions (no new secret). It grants read access to every advanced
+  hunting table, not only `AgentsInfo`.
+- Defender for Endpoint Plan 2 (included in Microsoft 365 E5; MDATP_XPLAT
+  covers macOS). Local AI agent discovery is documented by Microsoft for
+  Windows client devices (Defender Antivirus platform 4.18.26090.9+) and macOS
+  (Defender for Endpoint 101.26072.0017+), active mode. **Windows Server is not
+  confirmed by Microsoft's documentation** (Defender for Servers onboards them,
+  but the discovery is not documented there), and Linux is not covered.
+- Commercial cloud only (`graph.microsoft.com`, `login.microsoftonline.com`).
+- No Agent 365 / Microsoft 365 E7 needed (their risk fields are not
+  `AgentsInfo` columns and are not read).
+
+### Behaviour notes
+- **Isolation.** A missing Graph permission (HTTP 403, message names
+  `ThreatHunting.Read.All`), a rejected token or a 401 fails only the
+  `agent_sync` run (permanent, not retried) and shows in its banner. The
+  findings sync, its Defender client, its breaker and its banner are
+  unaffected; nothing on the findings path builds a Graph client.
+- **Graph client:** its own resilient HTTP instance (own circuit breaker),
+  connect 10 s / total 200 s, one retry on 429 / 502 / 503 / 504 under the
+  `honour` policy (10 s `Retry-After` cap), no GLPI proxy; the Test button uses
+  one attempt and 60 s. A 429 for the tenant hunting CPU quota fails the
+  night's run (the next scheduled run retries); a 429 never feeds the breaker.
+- **Enabled without credentials:** a `failed` run "Entra credentials not
+  configured (tenant / client / secret)", so the banner says why.
+- **All or nothing answer.** The whole answer is validated before any write:
+  every projected column present, more than 20 000 installs, a row count
+  different from the query's own `ExpectedRows`, a duplicate AgentId, a paged
+  answer or the service row cap all fail the run with no write.
+- **Statuses:** `active` / `blocked` (present), `uninstalled` / `deleted`
+  (Defender's explicit lifecycle, mirrored without a ratio cap), `absent`
+  (inferred, see below). An unknown lifecycle value stays `active`.
+- **MCP servers:** a list that Defender reports incompletely (missing total,
+  unusable entries, more than 25) is not written for that kind and the agent
+  shows "MCP list incomplete"; removal of an MCP row only happens for a
+  known, complete list of a present agent, behind the run-health gate.
+- **The first agent run after the upgrade** (and after enabling the job, or
+  after a failed / aborted / partial run) marks nothing absent, and removes no
+  MCP server: there is no healthy previous run yet.
+- **Absent marking** (the only population-wide write): only for present agents
+  missing from the answer whose last Defender record is older than 29 days
+  (a recently reported agent missing from the answer means the answer is
+  suspect: logged, not marked); only after a complete run with a non-empty
+  answer and a healthy previous run; capped at 25 % of present agents (from 5
+  up) and never the whole population; **dry-run by default**. A refusal is
+  shown on the config page with a one-shot Approve button (only while dry-run
+  is off). The approval covers exactly the refused count, is used once by the
+  next run and is dropped unused if that run cannot evaluate it. An empty
+  answer is never approvable.
+- **Secrets:** MCP launch commands and endpoints are redacted before storage
+  (`PluginDefendersyncSecretscrub`: credential flags, env assignments,
+  auth headers, URL userinfo / query, known token shapes, high-entropy
+  values; fail-closed `[withheld: unparseable]`) and never logged. Agent
+  instructions, descriptions, permissions, owners, memory, MCP credential
+  sub-keys and the raw `RawAgentInfo` blob are never requested. Logs carry
+  counts, `agent#<id>` labels and exception classes only.
+- **Retention:** retired agents (uninstalled / deleted / absent) and removed
+  MCP rows are purged 90 days after their status changed (own try/catch, never
+  changes the run outcome).
+- **Cron return** `volume > 0 ? 1 : 0`, as the findings sync. No "Sync now"
+  for agents: use Execute on Setup > Automatic actions > AgentSync.
+
+### Unchanged
+- The findings sync (`Sync`, `Defenderapi`, Security tab, vulnerability
+  list), the parked offboarding, and the sync-resilience helpers (still
+  template 1.2.0; their `preview()` / `approve_count` is used as is).
+
+### Known, not changed (AI agents)
+- No paging beyond 20 000 installs (the run fails instead).
+- The `AgentsInfo` refresh cadence is unverified: "absent" means "no Defender
+  record for 29+ days".
+- One answer row whose AgentId fails the format check makes the run `partial`
+  and blocks absent marking for that run and the next (fail-closed).
+- Unlinked agents live in entity 0 (visible only to profiles that see the root
+  entity). A sticky link may keep an agent on a renamed computer until a new
+  unique match.
+- Any change to the scrub rules re-keys the MCP rows: one night of "removed"
+  plus "new" rows.
+- Graph error texts and status codes are not verified live.
+- New strings are in the flat locale arrays: English-only until a gettext
+  migration (as 1.3.0).
+
+### To verify live (AI agents)
+- Tenant pre-checks in the Defender portal (schema, full query row count vs
+  `ExpectedRows`, `commandName` shape, `DeviceName` format, refresh cadence,
+  query duration).
+- GLPI 11: `menu_toadd` with an array, `NotFoundHttpException` on the form
+  pages, entity restriction and search options 40 / 80, default search with
+  `^...$` anchors; upgrade twice (idempotent install).
+
 ### Fixed
 - **Exposure API reported a long, healthy cron pass as `interrupted`.**
   `PluginDefendersyncExposure::forItem()` and `sourceHealth()` took their
@@ -13,6 +181,20 @@
   called it healthy. Both now build the keys from `staleness()` with
   `RUN_STUCK_AFTER` and `runMaxAge()`, the same as nexposesync. Key names, types
   and the "existing keys win" rule are unchanged.
+- **A non-empty but unusable Defender answer no longer reaches a destructive
+  write.**
+  - Findings: if `/vulnerabilities` returned entries but none yielded a usable
+    finding row (no CVE id), the remediation sweep ran with no `NOT` clause and
+    flipped every open finding of the machine to `remediated`. The sweep is
+    now skipped (logged) in that case. An EMPTY answer still sweeps, as before.
+  - Machines: `findMachineIdsByHostname()` skipped machine entries with no
+    `id` and returned `[]`, which the caller recorded as unmatched (deleting
+    the item's real machine rows; manual "Sync now" was ungated). It now throws
+    (`... a returned machine has no usable id`), so the item fails and nothing
+    is written. The recycle / purge listener already catches it.
+  - Evidence: a non-empty evidence answer from which nothing usable came out
+    returned `[]`, which made every stored detection proof blank. It now returns
+    `null` (lookup unusable, stored proofs left unchanged, logged).
 
 ## 1.3.0 — 2026-11-10
 

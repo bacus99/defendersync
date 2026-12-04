@@ -15,8 +15,14 @@ class PluginDefendersyncProfile extends CommonDBTM
     /** Right for the global vulnerability list (menu + search + item pages). */
     public const RIGHT_VULNERABILITY = 'plugin_defendersync_vulnerability';
 
+    /**
+     * Right for the AI agent inventory (1.4.0): Assets > AI agents, AI agent
+     * MCP servers, their item pages and the Computer > AI agents tab.
+     */
+    public const RIGHT_AGENT = 'plugin_defendersync_agent';
+
     /** All plugin rights, in display order. */
-    public const ALL_RIGHTS = [self::RIGHT_SECURITY, self::RIGHT_VULNERABILITY];
+    public const ALL_RIGHTS = [self::RIGHT_SECURITY, self::RIGHT_VULNERABILITY, self::RIGHT_AGENT];
 
     /** Editing the rights matrix itself requires GLPI's own `profile` right. */
     public static $rightname = 'profile';
@@ -50,6 +56,14 @@ class PluginDefendersyncProfile extends CommonDBTM
                 'itemtype' => 'PluginDefendersyncVulnerability',
                 'label'    => __('Vulnerability list (global view)', 'defendersync'),
                 'field'    => self::RIGHT_VULNERABILITY,
+                'rights'   => [
+                    READ => __('Read'),
+                ],
+            ],
+            [
+                'itemtype' => 'PluginDefendersyncAgent',
+                'label'    => __('AI agent inventory', 'defendersync'),
+                'field'    => self::RIGHT_AGENT,
                 'rights'   => [
                     READ => __('Read'),
                 ],

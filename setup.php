@@ -4,15 +4,17 @@
  * DefenderSync — GLPI plugin
  * Offboards a computer from Microsoft Defender for Endpoint when it is
  * recycled/purged in GLPI, and syncs per-machine vulnerability findings from
- * the Defender API via a daily cron.
+ * the Defender API via a daily cron. Since 1.4.0 a second daily cron
+ * inventories local AI agents and their MCP servers from the Defender XDR
+ * AgentsInfo table (Microsoft Graph advanced hunting).
  *
- * @version 1.3.0
+ * @version 1.4.0
  * @license GPL-3.0-or-later
  */
 
 use Glpi\Plugin\Hooks;
 
-define('PLUGIN_DEFENDERSYNC_VERSION',          '1.3.0');
+define('PLUGIN_DEFENDERSYNC_VERSION',          '1.4.0');
 define('PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION', '11.0.0');
 define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.99.99');
 
@@ -55,8 +57,20 @@ function plugin_init_defendersync(): void
     // Global vulnerability list (searchable itemtype, reverse view). Menu entry
     // under Assets; pages gated by the plugin_defendersync_vulnerability right.
     Plugin::registerClass('PluginDefendersyncVulnerability');
+
+    // AI agent inventory (1.4.0): searchable agent and MCP server itemtypes
+    // (Assets menu) and an "AI agents" tab on Computer. All three are gated by
+    // the plugin_defendersync_agent right (PluginDefendersyncProfile::RIGHT_AGENT).
+    Plugin::registerClass('PluginDefendersyncAgent');
+    Plugin::registerClass('PluginDefendersyncAgentmcp');
+    Plugin::registerClass('PluginDefendersyncAgenttab', ['addtabon' => ['Computer']]);
+
+    // VERIFY (V1) on the GLPI 11 server that Html::generateMenuSession() loops
+    // an array value here. Fallback if it does not: 'assets' =>
+    // 'PluginDefendersyncVulnerability' alone; the agent pages stay reachable
+    // through the cross-link buttons.
     $PLUGIN_HOOKS['menu_toadd']['defendersync'] = [
-        'assets' => 'PluginDefendersyncVulnerability',
+        'assets' => ['PluginDefendersyncVulnerability', 'PluginDefendersyncAgent', 'PluginDefendersyncAgentmcp'],
     ];
 
     // --- Offboarding hooks (PARKED — see PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED)
@@ -97,10 +111,13 @@ function plugin_init_defendersync(): void
         ];
     }
 
-    // The Defender findings sync runs as a GLPI automatic action (CronTask),
-    // registered in hook.php on install and dispatched as
-    // PluginDefendersyncSync::cronSync(). It is NOT a $PLUGIN_HOOKS['cron']
-    // entry — GLPI has no such hook; cron tasks live in glpi_crontasks.
+    // Both syncs run as GLPI automatic actions (CronTask), registered in
+    // hook.php on install: the Defender findings sync ("Sync", dispatched as
+    // PluginDefendersyncSync::cronSync()) and, since 1.4.0, the AI agent
+    // inventory ("AgentSync", dispatched as
+    // PluginDefendersyncAgentsync::cronAgentSync()). They are NOT
+    // $PLUGIN_HOOKS['cron'] entries — GLPI has no such hook; cron tasks live in
+    // glpi_crontasks.
 
     // Auto-load our classes
     spl_autoload_register(static function (string $class): void {
@@ -115,6 +132,15 @@ function plugin_init_defendersync(): void
             'PluginDefendersyncProfile'          => __DIR__ . '/inc/profile.class.php',
             'PluginDefendersyncExposure'         => __DIR__ . '/inc/exposure.class.php',
             'PluginDefendersyncVulnerability'    => __DIR__ . '/inc/vulnerability.class.php',
+            // AI agent inventory (1.4.0)
+            'PluginDefendersyncEntratoken'       => __DIR__ . '/inc/entratoken.class.php',
+            'PluginDefendersyncGraphapi'         => __DIR__ . '/inc/graphapi.class.php',
+            'PluginDefendersyncSecretscrub'      => __DIR__ . '/inc/secretscrub.class.php',
+            'PluginDefendersyncAgentmatcher'     => __DIR__ . '/inc/agentmatcher.class.php',
+            'PluginDefendersyncAgentsync'        => __DIR__ . '/inc/agentsync.class.php',
+            'PluginDefendersyncAgent'            => __DIR__ . '/inc/agent.class.php',
+            'PluginDefendersyncAgentmcp'         => __DIR__ . '/inc/agentmcp.class.php',
+            'PluginDefendersyncAgenttab'         => __DIR__ . '/inc/agenttab.class.php',
             // Sync-resilience helpers (copies of GLPI-Shared/templates/sync-resilience,
             // template version 1.2.0). The four HTTP classes live in one file.
             'PluginDefendersyncRunhealth'              => __DIR__ . '/inc/runhealth.class.php',
@@ -135,9 +161,9 @@ function plugin_version_defendersync(): array
     return [
         'name'         => 'DefenderSync',
         'version'      => PLUGIN_DEFENDERSYNC_VERSION,
-        'author'       => 'TC Transcontinental',
+        'author'       => 'Christian Bernard',
         'license'      => 'GPL-3.0-or-later',
-        'homepage'     => '',
+        'homepage'     => 'https://github.com/bacus99/defendersync',
         'requirements' => [
             'glpi' => [
                 'min' => PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION,

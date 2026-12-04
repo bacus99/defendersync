@@ -957,10 +957,12 @@ class PluginDefendersyncSync
         // Multiple Defender machines for one hostname → flag every row ambiguous.
         $matchStatus = count($machineIds) > 1 ? 'ambiguous' : 'matched';
 
-        $seenItems = [];
+        $seenItems  = [];
+        $vulnsFound = 0;   // entries Defender returned, usable or not (see the sweep below)
         foreach ($machineIds as $machineId) {
             $machineData = $api->getMachine($machineId);
             $vulns = $api->getMachineVulnerabilities($machineId);
+            $vulnsFound += count($vulns);
 
             // Detection proof (which installed software triggers each CVE).
             // Optional: needs Vulnerability.Read.All; null = lookup failed.
@@ -983,7 +985,22 @@ class PluginDefendersyncSync
         // (kept as history, never deleted). Reached only after every list of
         // this item was read completely (a truncated or malformed answer throws
         // before this point); in the cron pass also behind the run-health gate.
-        if ($sweepAllowed) {
+        //
+        // A non-empty findings answer in which no entry produced a usable row (no
+        // CVE id) is a malformed answer, not "everything is fixed": with $seenItems
+        // empty the sweep has no NOT clause and would flip every open finding of
+        // the item. Only an EMPTY answer (the machine really has no open findings)
+        // or one with at least one usable entry may sweep. The run-health gate does
+        // not catch this (a malformed-but-successful answer is a healthy run).
+        $listUsable = $vulnsFound === 0 || $seenItems !== [];
+        if (!$listUsable) {
+            self::log(sprintf(
+                'Remediation sweep skipped for %s %s: Defender returned %d finding(s) but none had a usable CVE id.',
+                $itemtype,
+                $itemName,
+                $vulnsFound
+            ));
+        } elseif ($sweepAllowed) {
             self::sweepRemediated($DB, $itemtype, $itemsId, array_keys($seenItems));
         }
 
@@ -1202,8 +1219,9 @@ class PluginDefendersyncSync
     private static function fetchEvidence(PluginDefendersyncDefenderapi $api, string $machineId): ?array
     {
         try {
-            $lines = [];
-            foreach ($api->getMachineVulnerabilityEvidence($machineId) as $entry) {
+            $lines   = [];
+            $entries = $api->getMachineVulnerabilityEvidence($machineId);
+            foreach ($entries as $entry) {
                 if (!is_array($entry)) {
                     continue;
                 }
@@ -1236,6 +1254,14 @@ class PluginDefendersyncSync
             foreach ($lines as $cve => $set) {
                 $joined = implode("\n", array_keys($set));
                 $out[$cve] = mb_strlen($joined) > 8000 ? mb_substr($joined, 0, 8000) . '…' : $joined;
+            }
+            // A non-empty answer from which nothing usable came out is a malformed
+            // answer, not "no proof": returning [] would make upsertFinding() blank
+            // every stored proof. null = lookup unusable, stored proofs untouched.
+            if ($out === [] && count($entries) > 0) {
+                self::log('Evidence lookup for machine ' . $machineId . ' returned ' . count($entries)
+                    . ' entr(y/ies) but none was usable — stored proofs left unchanged.');
+                return null;
             }
             return $out;
         } catch (PluginDefendersyncRunabortedexception | PluginDefendersyncPermanentauthexception $e) {

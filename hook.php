@@ -259,6 +259,12 @@ function plugin_defendersync_install(): bool
         return false;
     }
 
+    // ── AI agent inventory (1.4.0): 5 config columns + agents / agentmcps ──
+    // Additive and re-runnable; the agent sync is off and dry-run is on.
+    if (!plugin_defendersync_agents_install()) {
+        return false;
+    }
+
     // ── Plugin right: read-only access to the Defender Security tab ────────
     PluginDefendersyncProfile::install();
 
@@ -271,6 +277,23 @@ function plugin_defendersync_install(): bool
             'PluginDefendersyncSync',
             PluginDefendersyncSync::CRON_NAME,
             PluginDefendersyncSync::CRON_FREQUENCY,
+            [
+                'state' => CronTask::STATE_WAITING,
+                'mode'  => CronTask::MODE_EXTERNAL,
+            ]
+        );
+    }
+
+    // ── Automatic action (cron): AI agent inventory (1.4.0) ────────────────
+    // Literals on purpose: they must equal PluginDefendersyncAgentsync::CRON_NAME
+    // / CRON_FREQUENCY. Waiting, but the run does nothing until
+    // agent_sync_enabled is ticked in the configuration.
+    $cron = new CronTask();
+    if (!$cron->getFromDBbyName('PluginDefendersyncAgentsync', 'AgentSync')) {
+        CronTask::register(
+            'PluginDefendersyncAgentsync',
+            'AgentSync',
+            DAY_TIMESTAMP,
             [
                 'state' => CronTask::STATE_WAITING,
                 'mode'  => CronTask::MODE_EXTERNAL,
@@ -294,6 +317,10 @@ function plugin_defendersync_uninstall(): bool
     if ($cron->getFromDBbyName('PluginDefendersyncSync', PluginDefendersyncSync::CRON_NAME)) {
         $cron->delete(['id' => $cron->getID()]);
     }
+    $cron = new CronTask();
+    if ($cron->getFromDBbyName('PluginDefendersyncAgentsync', 'AgentSync')) {
+        $cron->delete(['id' => $cron->getID()]);
+    }
 
     $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_configs`");
     $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_models`");
@@ -303,6 +330,7 @@ function plugin_defendersync_uninstall(): bool
     $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_vulnerabilities_items`");
 
     plugin_defendersync_runs_uninstall();
+    plugin_defendersync_agents_uninstall();
 
     return true;
 }
@@ -390,6 +418,142 @@ function plugin_defendersync_runs_uninstall(): bool
         $DB->doQuery('DROP TABLE IF EXISTS `glpi_plugin_defendersync_runs`');
     } catch (\Throwable $e) {
         \Toolbox::logInFile('defendersync', '[uninstall] runs table failed: ' . get_class($e) . "\n", true);
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * AI agent inventory (1.4.0): the 5 agent columns on the configs row, then
+ * glpi_plugin_defendersync_agents (one row per Defender AgentId) and
+ * glpi_plugin_defendersync_agentmcps (its MCP servers). Purely additive and
+ * re-runnable: each column and table is existence-checked with
+ * $usecache = false. The AFTER chain follows the order of $cols, keep it.
+ * Raw DDL through $DB->doQuery() inside try / catch, no SQL comments in the
+ * DDL strings; dates are set from PHP, never from NOW().
+ */
+function plugin_defendersync_agents_install(): bool
+{
+    global $DB;
+
+    try {
+        $cfg  = 'glpi_plugin_defendersync_configs';
+        $cols = [
+            'agent_sync_enabled'          => "tinyint(1) NOT NULL DEFAULT 0 AFTER `sync_stall_count`",
+            'agent_absent_dry_run'        => "tinyint(1) NOT NULL DEFAULT 1 AFTER `agent_sync_enabled`",
+            'agent_absent_pending'        => "int unsigned NOT NULL DEFAULT 0 AFTER `agent_absent_dry_run`",
+            'agent_absent_pending_reason' => "varchar(255) NOT NULL DEFAULT '' AFTER `agent_absent_pending`",
+            'agent_absent_approve_count'  => "int unsigned NOT NULL DEFAULT 0 AFTER `agent_absent_pending_reason`",
+        ];
+        foreach ($cols as $col => $ddl) {
+            if (!$DB->fieldExists($cfg, $col, false)) {
+                $DB->doQuery("ALTER TABLE `$cfg` ADD `$col` $ddl");
+            }
+        }
+
+        if (!$DB->tableExists('glpi_plugin_defendersync_agents', false)) {
+            $DB->doQuery(
+                "CREATE TABLE `glpi_plugin_defendersync_agents` (
+                  `id` int unsigned NOT NULL AUTO_INCREMENT,
+                  `entities_id` int unsigned NOT NULL DEFAULT 0,
+                  `agent_id` varchar(128) NOT NULL,
+                  `name` varchar(255) NOT NULL DEFAULT '',
+                  `platform` varchar(64) NOT NULL DEFAULT 'LocalAgents',
+                  `vendor` varchar(255) NOT NULL DEFAULT '',
+                  `version` varchar(100) NOT NULL DEFAULT '',
+                  `lifecycle_status` varchar(32) NOT NULL DEFAULT '',
+                  `status` varchar(16) NOT NULL DEFAULT 'active',
+                  `related_process` varchar(255) NOT NULL DEFAULT '',
+                  `untrusted_process` tinyint(1) NOT NULL DEFAULT 0,
+                  `auto_approve` tinyint(1) NOT NULL DEFAULT 0,
+                  `device_name` varchar(255) NOT NULL DEFAULT '',
+                  `aad_device_id` varchar(64) NOT NULL DEFAULT '',
+                  `defender_machine_id` varchar(64) NOT NULL DEFAULT '',
+                  `account_name` varchar(255) NOT NULL DEFAULT '',
+                  `account_domain` varchar(255) NOT NULL DEFAULT '',
+                  `account_sid` varchar(190) NOT NULL DEFAULT '',
+                  `computers_id` int unsigned NOT NULL DEFAULT 0,
+                  `link_status` varchar(16) NOT NULL DEFAULT 'unmatched',
+                  `match_method` varchar(16) NOT NULL DEFAULT '',
+                  `mcp_count` int unsigned NOT NULL DEFAULT 0,
+                  `mcp_local_count` int unsigned NOT NULL DEFAULT 0,
+                  `mcp_remote_count` int unsigned NOT NULL DEFAULT 0,
+                  `mcp_secret_count` int unsigned NOT NULL DEFAULT 0,
+                  `mcp_insecure_count` int unsigned NOT NULL DEFAULT 0,
+                  `mcp_list_complete` tinyint(1) NOT NULL DEFAULT 0,
+                  `risk_level` varchar(16) NOT NULL DEFAULT 'none',
+                  `risk_score` tinyint unsigned NOT NULL DEFAULT 0,
+                  `risk_flags` varchar(255) NOT NULL DEFAULT '',
+                  `last_reported` timestamp NULL DEFAULT NULL,
+                  `last_updated` timestamp NULL DEFAULT NULL,
+                  `first_seen` timestamp NULL DEFAULT NULL,
+                  `last_seen` timestamp NULL DEFAULT NULL,
+                  `status_changed_at` timestamp NULL DEFAULT NULL,
+                  `date_mod` timestamp NULL DEFAULT NULL,
+                  PRIMARY KEY (`id`),
+                  UNIQUE KEY `agent_id` (`agent_id`),
+                  KEY `entities_id` (`entities_id`),
+                  KEY `computers_id` (`computers_id`),
+                  KEY `status` (`status`),
+                  KEY `name` (`name`(100)),
+                  KEY `vendor` (`vendor`(100)),
+                  KEY `risk_score` (`risk_score`),
+                  KEY `defender_machine_id` (`defender_machine_id`),
+                  KEY `status_changed_at` (`status_changed_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC"
+            );
+        }
+
+        if (!$DB->tableExists('glpi_plugin_defendersync_agentmcps', false)) {
+            $DB->doQuery(
+                "CREATE TABLE `glpi_plugin_defendersync_agentmcps` (
+                  `id` int unsigned NOT NULL AUTO_INCREMENT,
+                  `entities_id` int unsigned NOT NULL DEFAULT 0,
+                  `plugin_defendersync_agents_id` int unsigned NOT NULL,
+                  `computers_id` int unsigned NOT NULL DEFAULT 0,
+                  `mcp_key` char(40) NOT NULL,
+                  `mcp_kind` varchar(8) NOT NULL DEFAULT 'local',
+                  `name` varchar(255) NOT NULL DEFAULT '',
+                  `transport` varchar(64) NOT NULL DEFAULT '',
+                  `command_line` varchar(1024) NOT NULL DEFAULT '',
+                  `endpoint` varchar(1024) NOT NULL DEFAULT '',
+                  `endpoint_host` varchar(255) NOT NULL DEFAULT '',
+                  `redaction` tinyint unsigned NOT NULL DEFAULT 0,
+                  `insecure` tinyint(1) NOT NULL DEFAULT 0,
+                  `status` varchar(16) NOT NULL DEFAULT 'present',
+                  `first_seen` timestamp NULL DEFAULT NULL,
+                  `last_seen` timestamp NULL DEFAULT NULL,
+                  `status_changed_at` timestamp NULL DEFAULT NULL,
+                  `date_mod` timestamp NULL DEFAULT NULL,
+                  PRIMARY KEY (`id`),
+                  UNIQUE KEY `agent_mcp` (`plugin_defendersync_agents_id`, `mcp_key`),
+                  KEY `entities_id` (`entities_id`),
+                  KEY `computers_id` (`computers_id`),
+                  KEY `name` (`name`(100)),
+                  KEY `endpoint_host` (`endpoint_host`(100)),
+                  KEY `status` (`status`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC"
+            );
+        }
+    } catch (\Throwable $e) {
+        \Toolbox::logInFile('defendersync', '[install] AI agent tables failed: ' . get_class($e) . "\n", true);
+        return false;
+    }
+
+    return true;
+}
+
+/** Uninstall: the AI agent tables are plugin-owned inventory, safe to drop (the config columns go with the configs table). */
+function plugin_defendersync_agents_uninstall(): bool
+{
+    global $DB;
+
+    try {
+        $DB->doQuery('DROP TABLE IF EXISTS `glpi_plugin_defendersync_agentmcps`');
+        $DB->doQuery('DROP TABLE IF EXISTS `glpi_plugin_defendersync_agents`');
+    } catch (\Throwable $e) {
+        \Toolbox::logInFile('defendersync', '[uninstall] AI agent tables failed: ' . get_class($e) . "\n", true);
         return false;
     }
 

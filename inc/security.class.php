@@ -263,14 +263,8 @@ class PluginDefendersyncSecurity extends CommonGLPI
                 . '</td>';
 
             // Detection proof (installed software triggering the CVE + fixing
-            // KB) — truncated, full text in the tooltip. Same pattern as the
-            // vulnerability page.
-            $proof = trim((string) ($f['proof'] ?? ''));
-            echo '<td>' . ($proof !== ''
-                ? '<span title="' . htmlspecialchars($proof) . '">'
-                    . htmlspecialchars(self::truncate($proof, 120)) . '</span>'
-                : '<span class="text-muted">—</span>')
-                . '</td>';
+            // KB) — preview that expands inline to the full stored text.
+            echo '<td>' . self::expandable((string) ($f['proof'] ?? ''), 200) . '</td>';
 
             echo '<td>' . ($remediated
                 ? '<span class="badge bg-green-lt">' . __('Remediated', 'defendersync') . '</span>'
@@ -291,10 +285,13 @@ class PluginDefendersyncSecurity extends CommonGLPI
                 $href   = preg_match('/^CVE-\d{4}-\d+$/i', $cveRef)
                     ? 'https://msrc.microsoft.com/update-guide/vulnerability/' . rawurlencode(strtoupper($cveRef))
                     : self::searchUrl($description);
-                echo '<td><a href="' . htmlspecialchars($href) . '"'
-                    . ' target="_blank" rel="noopener noreferrer"'
-                    . ' title="' . htmlspecialchars($description) . '">'
-                    . htmlspecialchars(self::truncate($description, 90)) . '</a></td>';
+                // Preview expands inline to the full description; the advisory
+                // link is kept, shown under the full text.
+                $advisoryLink = '<div class="mt-1"><a href="' . htmlspecialchars($href) . '"'
+                    . ' target="_blank" rel="noopener noreferrer">'
+                    . '<i class="ti ti-external-link me-1"></i>' . __('Advisory', 'defendersync')
+                    . '</a></div>';
+                echo '<td>' . self::expandable($description, 240, $advisoryLink) . '</td>';
             } else {
                 echo '<td><span class="text-muted">—</span></td>';
             }
@@ -854,6 +851,47 @@ class PluginDefendersyncSecurity extends CommonGLPI
     private static function truncate(string $text, int $len): string
     {
         return mb_strlen($text) > $len ? mb_substr($text, 0, $len - 1) . '…' : $text;
+    }
+
+    /**
+     * Cell HTML for a long text (detection proof, description): short text is
+     * shown as is; longer text shows a truncated preview that expands inline
+     * (native <details>, no JS) to the FULL stored text with line breaks kept.
+     * The preview is hidden once open (no duplicated text). Replaces the old
+     * hover-only tooltip, which was unreadable for long text.
+     *
+     * @param string $extraHtml trusted, already-escaped HTML appended below the full text
+     */
+    public static function expandable(string $text, int $len, string $extraHtml = ''): string
+    {
+        $text = trim($text);
+        if ($text === '') {
+            return '<span class="text-muted">—</span>';
+        }
+        if (mb_strlen($text) <= $len && !str_contains($text, "\n") && $extraHtml === '') {
+            return htmlspecialchars($text);
+        }
+
+        static $styled = false;
+        $style = '';
+        if (!$styled) {
+            $styled = true;
+            $style = '<style>'
+                . 'details.nxs-exp[open]>summary .nxs-prev{display:none}'
+                . 'details.nxs-exp:not([open])>summary .nxs-less{display:none}'
+                . '</style>';
+        }
+
+        return $style . '<details class="nxs-exp"><summary style="cursor:pointer">'
+            . '<span class="nxs-prev">'
+            . htmlspecialchars(self::truncate(str_replace("\n", ' ', $text), $len))
+            . '</span>'
+            . '<span class="nxs-less text-muted">' . __('Show less', 'defendersync') . '</span>'
+            . '</summary>'
+            . '<div class="mt-1" style="white-space:pre-wrap;min-width:24rem;max-width:60rem">'
+            . htmlspecialchars($text) . '</div>'
+            . $extraHtml
+            . '</details>';
     }
 
     /**

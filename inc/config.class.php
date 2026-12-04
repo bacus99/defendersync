@@ -49,7 +49,7 @@ class PluginDefendersyncConfig extends CommonDBTM
     // ------------------------------------------------------------------
 
     /**
-     * @return array{api_url:string,tenant_id:string,client_id:string,client_secret:string,ssl_verify:bool,dry_run:bool,review_queue_enabled:bool,sync_enabled:bool,sync_batch_size:int,sync_cursor:int,sync_itemtypes:string,sync_active_itemtype:string}
+     * @return array{api_url:string,tenant_id:string,client_id:string,client_secret:string,ssl_verify:bool,dry_run:bool,review_queue_enabled:bool,sync_enabled:bool,sync_batch_size:int,sync_cursor:int,sync_itemtypes:string,sync_active_itemtype:string,agent_sync_enabled:bool,agent_absent_dry_run:bool,agent_absent_pending:int,agent_absent_pending_reason:string,agent_absent_approve_count:int}
      */
     public static function getConfig(): array
     {
@@ -71,6 +71,9 @@ class PluginDefendersyncConfig extends CommonDBTM
                 'ssl_verify' => true, 'dry_run' => false, 'review_queue_enabled' => true,
                 'sync_enabled' => true, 'sync_batch_size' => 0, 'sync_cursor' => 0,
                 'sync_itemtypes' => 'Computer', 'sync_active_itemtype' => 'Computer',
+                'agent_sync_enabled' => false, 'agent_absent_dry_run' => true,
+                'agent_absent_pending' => 0, 'agent_absent_pending_reason' => '',
+                'agent_absent_approve_count' => 0,
             ];
         }
 
@@ -90,6 +93,14 @@ class PluginDefendersyncConfig extends CommonDBTM
         $row['sync_active_itemtype'] = trim((string) ($row['sync_active_itemtype'] ?? '')) !== ''
             ? trim((string) $row['sync_active_itemtype'])
             : 'Computer';
+
+        // AI agent inventory (1.4.0). Dry-run is fail-closed: a missing or
+        // unreadable column reads as ON (only an explicit 0 turns it off).
+        $row['agent_sync_enabled']          = (bool) ($row['agent_sync_enabled'] ?? 0);
+        $row['agent_absent_dry_run']        = !isset($row['agent_absent_dry_run']) || (int) $row['agent_absent_dry_run'] !== 0;
+        $row['agent_absent_pending']        = (int) ($row['agent_absent_pending'] ?? 0);
+        $row['agent_absent_pending_reason'] = (string) ($row['agent_absent_pending_reason'] ?? '');
+        $row['agent_absent_approve_count']  = (int) ($row['agent_absent_approve_count'] ?? 0);
 
         return $row;
     }
@@ -159,6 +170,19 @@ class PluginDefendersyncConfig extends CommonDBTM
         if (PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED) {
             $data['dry_run']              = (int) !empty($input['dry_run']);
             $data['review_queue_enabled'] = (int) !empty($input['review_queue_enabled']);
+        }
+
+        // AI agent inventory (1.4.0): written only when the form sent the key,
+        // so a page cached from before the upgrade keeps the stored values.
+        // Dry-run is fail-closed: anything but an explicit '0' keeps it ON.
+        // agent_absent_pending / _reason / _approve_count are never written
+        // here (the agent sync and the one-shot approval own them).
+        if (array_key_exists('agent_sync_enabled', $input)) {
+            $data['agent_sync_enabled'] = (int) !empty($input['agent_sync_enabled']);
+        }
+        if (array_key_exists('agent_absent_dry_run', $input)) {
+            $data['agent_absent_dry_run'] = (is_scalar($input['agent_absent_dry_run'])
+                && (string) $input['agent_absent_dry_run'] === '0') ? 0 : 1;
         }
 
         $existing = $DB->request([
@@ -341,6 +365,82 @@ class PluginDefendersyncConfig extends CommonDBTM
                 </div>
                 <?php endif; ?>
 
+                <?php
+                // AI agent inventory (1.4.0): separate job, banner, enable flag and
+                // Graph client; the findings sync above is not affected by it.
+                $agentState = PluginDefendersyncAgentsync::absentPendingState();
+                $agentPending  = (int) ($agentState['pending'] ?? 0);
+                $agentReason   = (string) ($agentState['reason'] ?? '');
+                $agentApproved = (int) ($agentState['approved'] ?? 0);
+                $agentDryRun   = (bool) ($agentState['dry_run'] ?? true);
+                ?>
+                <hr>
+                <h4 class="h5"><i class="ti ti-robot me-1"></i> <?= __('AI agent inventory (Microsoft Graph)', 'defendersync') ?></h4>
+
+                <?php // Run-health banner of the agent_sync job (escaped inside the helper). ?>
+                <?= PluginDefendersyncAgentsync::runHealthBanner() ?>
+
+                <div class="mb-3 form-check">
+                    <input type="checkbox" class="form-check-input dfs-check" name="agent_sync_enabled"
+                           id="<?= $uid ?>_agenten" value="1" <?= $config['agent_sync_enabled'] ? 'checked' : '' ?>>
+                    <label class="form-check-label" for="<?= $uid ?>_agenten">
+                        <?= __('Enable the daily AI agent inventory sync', 'defendersync') ?>
+                    </label>
+                    <div class="form-text text-muted">
+                        <?= __('Reads local AI agents and their MCP servers from the Defender XDR AgentsInfo table (last 30 days) through Microsoft Graph advanced hunting. Uses the tenant / client / secret above; the app registration also needs the Microsoft Graph application permission ThreatHunting.Read.All with admin consent (read access to all advanced hunting tables) and Defender for Endpoint Plan 2 (included in Microsoft 365 E5). A missing permission fails only this sync, never the findings sync. MCP launch commands are redacted before storage; agent instructions are never read.', 'defendersync') ?>
+                    </div>
+                    <div class="form-text text-muted">
+                        <?= __('Local AI agent discovery is documented by Microsoft for Windows client devices (Defender Antivirus platform 4.18.26090.9 or later) and macOS (Defender for Endpoint 101.26072.0017 or later). It is not confirmed for Windows Server, and Linux is not covered.', 'defendersync') ?>
+                    </div>
+                </div>
+
+                <div class="mb-3 form-check">
+                    <input type="checkbox" class="form-check-input dfs-check" name="agent_absent_dry_run"
+                           id="<?= $uid ?>_agentdry" value="1" <?= $config['agent_absent_dry_run'] ? 'checked' : '' ?>>
+                    <label class="form-check-label" for="<?= $uid ?>_agentdry">
+                        <?= __('Dry run: only log agents that would be marked absent', 'defendersync') ?>
+                    </label>
+                    <div class="form-text text-muted">
+                        <?= __('Agents missing from the 30-day answer whose last Defender record is older than 29 days are marked absent only when this is off, the previous agent sync was healthy, and no more than 25 % of present agents (from 5 up) and never all of them would change.', 'defendersync') ?>
+                    </div>
+                </div>
+
+                <?php if ($agentPending > 0 && $agentReason === 'dry-run') : ?>
+                    <div class="alert alert-info py-2" role="alert">
+                        <?= htmlspecialchars(sprintf(__('Dry run: %d agent(s) would be marked absent at the last run.', 'defendersync'), $agentPending)) ?>
+                    </div>
+                <?php elseif ($agentPending > 0) : ?>
+                    <div class="alert alert-warning py-2" role="alert">
+                        <div>
+                            <?= htmlspecialchars(sprintf(__('The last agent sync refused to mark %d agent(s) absent: %s', 'defendersync'), $agentPending, $agentReason)) ?>
+                        </div>
+                        <?php if (!$agentDryRun) : ?>
+                            <button type="button" class="btn btn-sm btn-warning mt-2"
+                                    id="<?= $uid ?>_agentapprove" data-count="<?= $agentPending ?>">
+                                <i class="ti ti-check me-1"></i><?= htmlspecialchars(sprintf(__('Approve marking %d agent(s) absent once', 'defendersync'), $agentPending)) ?>
+                            </button>
+                        <?php endif; ?>
+                    </div>
+                <?php endif; ?>
+                <?php if ($agentApproved > 0) : ?>
+                    <div class="mb-3">
+                        <small class="text-muted">
+                            <?= htmlspecialchars(sprintf(__('Approval recorded for %d agent(s); applied at the next agent sync if the count still matches, dropped unused if that run cannot evaluate it.', 'defendersync'), $agentApproved)) ?>
+                        </small>
+                    </div>
+                <?php endif; ?>
+
+                <?php if (Session::haveRight('plugin_defendersync_agent', READ)) : ?>
+                <div class="mb-3">
+                    <small class="text-muted">
+                        <i class="ti ti-robot me-1"></i>
+                        <a href="<?= htmlspecialchars($webDir . '/front/agent.php') ?>">
+                            <?= __('Open the AI agent inventory', 'defendersync') ?>
+                        </a>
+                    </small>
+                </div>
+                <?php endif; ?>
+
             </div>
 
             <?php if (!empty($reviewItems)) : ?>
@@ -417,6 +517,9 @@ class PluginDefendersyncConfig extends CommonDBTM
                     <button type="button" class="btn btn-outline-secondary" id="<?= $uid ?>_validate">
                         <i class="ti ti-plug-connected me-1"></i><?= __('Test connection', 'defendersync') ?>
                     </button>
+                    <button type="button" class="btn btn-outline-secondary" id="<?= $uid ?>_agentvalidate">
+                        <i class="ti ti-robot me-1"></i><?= __('Test AI agent access', 'defendersync') ?>
+                    </button>
                     <button type="button" class="btn btn-primary" id="<?= $uid ?>_save">
                         <i class="ti ti-device-floppy me-1"></i><?= __('Save') ?>
                     </button>
@@ -440,6 +543,14 @@ class PluginDefendersyncConfig extends CommonDBTM
                     };
                 }
             });
+        }
+
+        // Server text (error messages can carry a proxy / captive-portal body
+        // snippet) is HTML-escaped before it reaches a toast.
+        function dfsEsc(s) {
+            var d = document.createElement('div');
+            d.textContent = String(s);
+            return d.innerHTML;
         }
 
         document.querySelectorAll('.review-action').forEach(function (button) {
@@ -498,9 +609,9 @@ class PluginDefendersyncConfig extends CommonDBTM
                 .then(parseAjaxResponse)
                 .then(function (json) {
                     if (json.ok) {
-                        glpi_toast_info(json.message || <?= json_encode(__('Defender API access validated successfully', 'defendersync')) ?>);
+                        glpi_toast_info(dfsEsc(json.message || <?= json_encode(__('Defender API access validated successfully', 'defendersync')) ?>));
                     } else {
-                        glpi_toast_error(<?= json_encode(__('Test failed: ', 'defendersync')) ?> + (json.error || ''));
+                        glpi_toast_error(<?= json_encode(__('Test failed: ', 'defendersync')) ?> + dfsEsc(json.error || ''));
                     }
                 })
                 .catch(function (e) {
@@ -508,6 +619,97 @@ class PluginDefendersyncConfig extends CommonDBTM
                     console.error('DefenderSync validation error:', e);
                 });
         });
+
+        // AI agent inventory (1.4.0): Test AI agent access (Microsoft Graph), nothing is saved.
+        document.getElementById(<?= json_encode($uid . '_agentvalidate') ?>).addEventListener('click', function () {
+            var card = document.getElementById(<?= json_encode($uid) ?>);
+            var url  = <?= json_encode($webDir) ?> + '/ajax/agentvalidate.php';
+            var fd   = new FormData();
+            var csrfToken = typeof getAjaxCsrfToken === 'function' ? getAjaxCsrfToken() : '';
+
+            if (csrfToken) {
+                fd.append('_glpi_csrf_token', csrfToken);
+            }
+
+            card.querySelectorAll('.dfs-field').forEach(function (el) {
+                fd.append(el.name, el.value);
+            });
+            card.querySelectorAll('.dfs-check').forEach(function (el) {
+                fd.append(el.name, el.checked ? '1' : '0');
+            });
+
+            fetch(url, {
+                method: 'POST',
+                body: fd,
+                credentials: 'same-origin',
+                headers: {
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Accept': 'application/json',
+                    'X-Glpi-Csrf-Token': csrfToken
+                }
+            })
+                .then(parseAjaxResponse)
+                .then(function (json) {
+                    if (json.ok) {
+                        glpi_toast_info(dfsEsc(json.message || <?= json_encode(__('Microsoft Graph access validated', 'defendersync')) ?>));
+                    } else {
+                        glpi_toast_error(<?= json_encode(__('Test failed: ', 'defendersync')) ?> + dfsEsc(json.error || ''));
+                    }
+                })
+                .catch(function (e) {
+                    glpi_toast_error(<?= json_encode(__('Test failed — check server logs.', 'defendersync')) ?>);
+                    console.error('DefenderSync AI agent validation error:', e);
+                });
+        });
+
+        // AI agent inventory (1.4.0): one-shot approval of a refused absent marking.
+        (function () {
+            var approveButton = document.getElementById(<?= json_encode($uid . '_agentapprove') ?>);
+            if (!approveButton) {
+                return;
+            }
+            approveButton.addEventListener('click', function () {
+                var count = this.getAttribute('data-count') || '';
+                if (!window.confirm(<?= json_encode(__('Approve marking these AI agents absent once, at the next agent sync?', 'defendersync')) ?>)) {
+                    return;
+                }
+                var url = <?= json_encode($webDir) ?> + '/ajax/agentapprove.php';
+                var fd  = new FormData();
+                var csrfToken = typeof getAjaxCsrfToken === 'function' ? getAjaxCsrfToken() : '';
+
+                fd.append('count', count);
+                if (csrfToken) {
+                    fd.append('_glpi_csrf_token', csrfToken);
+                }
+
+                approveButton.disabled = true;
+                fetch(url, {
+                    method: 'POST',
+                    body: fd,
+                    credentials: 'same-origin',
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Accept': 'application/json',
+                        'X-Glpi-Csrf-Token': csrfToken
+                    }
+                })
+                    .then(parseAjaxResponse)
+                    .then(function (json) {
+                        if (json.ok) {
+                            glpi_toast_info(dfsEsc(json.message || ''));
+                            window.setTimeout(function () { location.reload(); }, 1500);
+                        } else {
+                            approveButton.disabled = false;
+                            glpi_toast_error(<?= json_encode(__('Approval failed: ', 'defendersync')) ?> + dfsEsc(json.error || ''));
+                        }
+                    })
+                    .catch(function (e) {
+                        approveButton.disabled = false;
+                        glpi_toast_error(<?= json_encode(__('Approval failed — check server logs.', 'defendersync')) ?>);
+                        console.error('DefenderSync AI agent approval error:', e);
+                    });
+            });
+        })();
 
         document.getElementById(<?= json_encode($uid . '_save') ?>).addEventListener('click', function () {
             var card = document.getElementById(<?= json_encode($uid) ?>);
@@ -542,7 +744,7 @@ class PluginDefendersyncConfig extends CommonDBTM
                     if (json.ok) {
                         glpi_toast_info(<?= json_encode(__('Configuration updated successfully', 'defendersync')) ?>);
                     } else {
-                        glpi_toast_error(<?= json_encode(__('Save failed: ', 'defendersync')) ?> + (json.error || ''));
+                        glpi_toast_error(<?= json_encode(__('Save failed: ', 'defendersync')) ?> + dfsEsc(json.error || ''));
                     }
                 })
                 .catch(function (e) {

@@ -28,6 +28,11 @@
  * (fresh, stale, failing, interrupted, never, unknown). A null answer carries
  * none of them: read sourceHealth() for the source-level equivalent.
  * Consumers read the new keys behind isset().
+ *
+ * AI agent inventory (since 1.4.0, additive): agentsForComputer(),
+ * agentSourceHealth() and agentStatusLevel() read the agent cache filled by
+ * the separate AgentSync job (run job agent_sync). Same null = unknown
+ * contract; counts only, no names, accounts or commands.
  */
 class PluginDefendersyncExposure
 {
@@ -176,6 +181,196 @@ class PluginDefendersyncExposure
             return 'warn';
         }
         return 'ok';
+    }
+
+    // ------------------------------------------------------------------
+    // AI agent inventory (1.4.0, additive: nothing above is changed)
+    // ------------------------------------------------------------------
+
+    /**
+     * Local AI agents of a GLPI computer, from the agent inventory cache
+     * (glpi_plugin_defendersync_agents, filled by PluginDefendersyncAgentsync).
+     * Never calls Microsoft Graph. Counts plus a short sorted vendor list
+     * (max 10), over PRESENT agents (status active / blocked): no agent name,
+     * account, device name, command or endpoint is exposed.
+     * SECURITY: `vendors` holds untrusted, endpoint-reported text (a crafted
+     * local agent manifest controls it). Consumers MUST HTML-escape every
+     * entry (htmlescape() / htmlspecialchars()) before printing it.
+     *
+     * Return semantics (same "unknown is not clean" contract as forItem()):
+     *   - null  → unknown: the item id is invalid, the agent table is missing,
+     *             or the computer has no agent row at all AND either the agent
+     *             sync has never succeeded or the computer is not matched to a
+     *             Defender machine (no real assets row). Never show it as "no
+     *             AI agent".
+     *   - array → counts, possibly all zero (an onboarded computer on which
+     *             Defender reported no local AI agent). risk_level is the
+     *             DefenderSync local heuristic (none/low/medium/high), not
+     *             Microsoft's risk level.
+     * Every array also carries synced_at / stale / state from
+     * agentSourceHealth() (agent_sync job; existing keys win). A database
+     * error answers null (unknown).
+     *
+     * @return array{agents:int,auto_approve:int,untrusted_process:int,risky:int,mcp_servers:int,mcp_secrets:int,mcp_insecure:int,risk_level:string,vendors:list<string>,last_reported:?string,synced_at:?string,stale:bool,state:string}|null
+     */
+    public static function agentsForComputer(int $computerId): ?array
+    {
+        global $DB;
+
+        if ($computerId <= 0) {
+            return null;
+        }
+
+        try {
+            if (!$DB->tableExists('glpi_plugin_defendersync_agents')) {
+                return null;
+            }
+
+            $present = PluginDefendersyncAgent::PRESENT_STATUSES;
+            $scores  = PluginDefendersyncAgent::RISK_SCORES;
+
+            $out = [
+                'agents'            => 0,
+                'auto_approve'      => 0,
+                'untrusted_process' => 0,
+                'risky'             => 0,
+                'mcp_servers'       => 0,
+                'mcp_secrets'       => 0,
+                'mcp_insecure'      => 0,
+                'risk_level'        => 'none',
+                'vendors'           => [],
+                'last_reported'     => null,
+            ];
+
+            $sawRow  = false;
+            $worst   = -1;
+            $vendors = [];
+            foreach ($DB->request([
+                'SELECT' => [
+                    'status', 'vendor', 'auto_approve', 'untrusted_process', 'mcp_count',
+                    'mcp_secret_count', 'mcp_insecure_count', 'risk_level', 'last_reported',
+                ],
+                'FROM'   => 'glpi_plugin_defendersync_agents',
+                'WHERE'  => ['computers_id' => $computerId],
+            ]) as $a) {
+                $sawRow = true;
+                if (!in_array((string) ($a['status'] ?? ''), $present, true)) {
+                    continue;                    // gone (uninstalled / deleted / absent): history only
+                }
+
+                $auto      = (int) ($a['auto_approve'] ?? 0) === 1;
+                $untrusted = (int) ($a['untrusted_process'] ?? 0) === 1;
+
+                $out['agents']++;
+                $out['auto_approve']      += $auto ? 1 : 0;
+                $out['untrusted_process'] += $untrusted ? 1 : 0;
+                $out['risky']             += ($auto && $untrusted) ? 1 : 0;
+                $out['mcp_servers']       += (int) ($a['mcp_count'] ?? 0);
+                $out['mcp_secrets']       += (int) ($a['mcp_secret_count'] ?? 0);
+                $out['mcp_insecure']      += (int) ($a['mcp_insecure_count'] ?? 0);
+
+                $level = strtolower(trim((string) ($a['risk_level'] ?? '')));
+                if (isset($scores[$level]) && (int) $scores[$level] > $worst) {
+                    $worst = (int) $scores[$level];
+                    $out['risk_level'] = $level;
+                }
+
+                $vendor = trim((string) ($a['vendor'] ?? ''));
+                if ($vendor !== '') {
+                    $vendors[$vendor] = true;
+                }
+
+                $reported = $a['last_reported'] ?? null;
+                if (!empty($reported) && ($out['last_reported'] === null || (string) $reported > $out['last_reported'])) {
+                    $out['last_reported'] = (string) $reported;
+                }
+            }
+
+            if (!$sawRow && (!PluginDefendersyncAgentsync::hasEverSucceeded() || !self::hasRealAssetRow($computerId))) {
+                return null;                     // unknown, not "no AI agent"
+            }
+
+            $names = array_map('strval', array_keys($vendors));
+            sort($names, SORT_NATURAL | SORT_FLAG_CASE);
+            $out['vendors'] = array_slice($names, 0, 10);
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return $out + self::agentSourceHealth();
+    }
+
+    /**
+     * Source-level health of the AI agent sync (job agent_sync), the
+     * synced_at / stale / state keys of agentsForComputer(): same mapping as
+     * sourceHealth(), with the agent job's own window and 3 h stuck window
+     * (never Runhealth::exposure() / decorate()). Never throws: an unreadable
+     * state answers unknown / stale.
+     *
+     * @return array{synced_at:?string,stale:bool,state:string}
+     */
+    public static function agentSourceHealth(): array
+    {
+        try {
+            $st = PluginDefendersyncRunhealth::staleness(
+                PluginDefendersyncAgentsync::RUN_JOB,
+                PluginDefendersyncAgentsync::runMaxAge(),
+                PluginDefendersyncAgentsync::RUN_STUCK_AFTER,
+                true
+            );
+        } catch (\Throwable $e) {
+            return ['synced_at' => null, 'stale' => true, 'state' => 'unknown'];
+        }
+        return [
+            'synced_at' => $st['last_success_at'],
+            'stale'     => $st['last_success_at'] === null || in_array($st['state'], ['unknown', 'never', 'stale'], true),
+            'state'     => $st['state'],
+        ];
+    }
+
+    /**
+     * Green/amber/red/grey classifier for agentsForComputer():
+     *   'unknown' → null (unknown, never "clean")
+     *   'crit'    → worst local risk is high
+     *   'warn'    → worst local risk is medium
+     *   'ok'      → low, none, or no present agent
+     */
+    public static function agentStatusLevel(?array $agents): string
+    {
+        if ($agents === null) {
+            return 'unknown';
+        }
+        $level = strtolower((string) ($agents['risk_level'] ?? 'none'));
+        if ($level === 'high') {
+            return 'crit';
+        }
+        if ($level === 'medium') {
+            return 'warn';
+        }
+        return 'ok';
+    }
+
+    /** True when the findings sync matched this computer to a real Defender machine (assets row with a machine id). */
+    private static function hasRealAssetRow(int $computerId): bool
+    {
+        global $DB;
+
+        if (!$DB->tableExists('glpi_plugin_defendersync_assets')) {
+            return false;
+        }
+        foreach ($DB->request([
+            'SELECT' => ['id'],
+            'FROM'   => 'glpi_plugin_defendersync_assets',
+            'WHERE'  => [
+                'itemtype' => 'Computer',
+                'items_id' => $computerId,
+                'NOT'      => ['defender_machine_id' => ''],
+            ],
+            'LIMIT'  => 1,
+        ]) as $row) {
+            return true;
+        }
+        return false;
     }
 
     /**
