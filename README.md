@@ -4,7 +4,7 @@ Keeps **Microsoft Defender for Endpoint** in sync with GLPI: when a computer is 
 
 Current version: **1.4.0** (GLPI 11).
 
-> ⏸️ **Offboarding is currently PARKED.** Machine removal is not permitted on our Defender tenant yet, so the entire offboarding side (recycle/purge listeners, per-model toggle, approval queue) is disabled behind the `PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED` flag in `setup.php` (set to `false`). **Only the findings sync and the AI agent inventory are active.** Flip the flag to `true` to restore it — the code, tables and endpoints are all still in place. The sections below describe the offboarding behaviour as it works once re-enabled.
+> ⏸️ **Offboarding is currently PARKED.** Machine removal is not permitted on every Defender tenant yet, so the entire offboarding side (recycle/purge listeners, per-model toggle, approval queue) is disabled behind the `PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED` flag in `setup.php` (set to `false`). **Only the findings sync and the AI agent inventory are active.** Flip the flag to `true` to restore it — the code, tables and endpoints are all still in place. The sections below describe the offboarding behaviour as it works once re-enabled.
 
 > The Defender API has no "delete machine" — **offboarding** is the destructive analogue. An offboarded device stops sending data and ages out of the Defender console after the retention period.
 

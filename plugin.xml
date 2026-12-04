@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root>
+   <name>DefenderSync</name>
+   <key>defendersync</key>
+   <state>stable</state>
+
+   <logo>https://raw.githubusercontent.com/bacus99/defendersync/master/logo.svg</logo>
+
+   <description>
+      <short>
+         <en><![CDATA[Syncs Microsoft Defender for Endpoint vulnerability findings and local AI agents (with their MCP servers) into GLPI, and offboards retired computers.]]></en>
+         <fr><![CDATA[Synchronise les vulnérabilités Microsoft Defender for Endpoint et les agents IA locaux (avec leurs serveurs MCP) dans GLPI, et retire les ordinateurs recyclés.]]></fr>
+      </short>
+      <long>
+         <en><![CDATA[
+DefenderSync keeps Microsoft Defender for Endpoint and the GLPI CMDB in sync.<br /><br />
+<strong>Key features:</strong><br />
+- Daily vulnerability sync: per-computer exposure, risk score and findings (CVE, severity, CVSS, exploitability, detection proof) cached locally, so GLPI pages never call Defender while rendering.<br />
+- "Defender Security" tab on Computers and a global Vulnerabilities list with a reverse view of every affected computer.<br />
+- AI agent inventory: the local AI agents and MCP servers Defender discovers on devices, read from Defender XDR through Microsoft Graph, with secrets redacted before storage and a review step for absent agents.<br />
+- Offboarding of retired computers (recycle with the uninstall plugin, or purge), gated by dry-run, a per-model opt-in and an approval queue. Disabled by default.<br />
+- Sync resilience: run history and health banner, retrying HTTP client with circuit breaker, guarded sweeps so a failed run never marks findings as remediated.<br />
+- Credentials stored encrypted; two dedicated rights; read-only toward Defender except for offboarding.
+         ]]></en>
+         <fr><![CDATA[
+DefenderSync maintient Microsoft Defender for Endpoint et la CMDB de GLPI synchronisés.<br /><br />
+<strong>Fonctionnalités principales :</strong><br />
+- Synchronisation quotidienne des vulnérabilités : exposition par ordinateur, score de risque et constats (CVE, sévérité, CVSS, exploitabilité, preuve de détection) mis en cache localement, sans appel à Defender à l'affichage.<br />
+- Onglet « Defender Security » sur les Ordinateurs et liste globale des vulnérabilités avec vue inverse des ordinateurs concernés.<br />
+- Inventaire des agents IA : agents IA locaux et serveurs MCP découverts par Defender, lus dans Defender XDR via Microsoft Graph, secrets masqués avant stockage et étape de revue pour les agents absents.<br />
+- Retrait des ordinateurs recyclés (recyclage via le plugin uninstall, ou purge), protégé par un mode simulation, une activation par modèle et une file d'approbation. Désactivé par défaut.<br />
+- Résilience : historique des exécutions et bandeau de santé, client HTTP avec reprises et disjoncteur, nettoyages protégés pour qu'une exécution en échec ne marque jamais des constats comme corrigés.<br />
+- Identifiants chiffrés ; deux droits dédiés ; lecture seule vers Defender sauf pour le retrait.
+         ]]></fr>
+      </long>
+   </description>
+
+   <homepage>https://github.com/bacus99/defendersync</homepage>
+   <download>https://github.com/bacus99/defendersync/releases</download>
+   <issues>https://github.com/bacus99/defendersync/issues</issues>
+   <readme>https://github.com/bacus99/defendersync/blob/master/README.md</readme>
+
+   <authors>
+      <author>Christian Bernard</author>
+   </authors>
+
+   <versions>
+      <version>
+         <num>1.4.0</num>
+         <compatibility>~11.0</compatibility>
+         <download_url>https://github.com/bacus99/defendersync/releases/download/1.4.0/glpi-defendersync-1.4.0.tar.bz2</download_url>
+      </version>
+   </versions>
+
+   <langs>
+      <lang>en_US</lang>
+      <lang>fr_FR</lang>
+   </langs>
+
+   <license>GPL-3.0-or-later</license>
+
+   <category>security</category>
+
+   <tags>
+      <en>
+         <tag>defender</tag>
+         <tag>microsoft</tag>
+         <tag>vulnerabilities</tag>
+         <tag>security</tag>
+         <tag>cmdb</tag>
+      </en>
+      <fr>
+         <tag>defender</tag>
+         <tag>microsoft</tag>
+         <tag>vulnérabilités</tag>
+         <tag>sécurité</tag>
+         <tag>cmdb</tag>
+      </fr>
+   </tags>
+
+   <screenshots>
+      <!-- Add captured screenshots (Defender Security tab, vulnerability list, AI agents). -->
+   </screenshots>
+</root>

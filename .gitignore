@@ -2,3 +2,6 @@
 *.log
 .claude/
 /defendersync/
+dist/
+.build/
+*.tar.bz2

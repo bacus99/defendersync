@@ -18,7 +18,7 @@ define('PLUGIN_DEFENDERSYNC_VERSION',          '1.4.0');
 define('PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION', '11.0.0');
 define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.99.99');
 
-// PARKED: machine offboarding is not permitted on our Defender tenant yet, so
+// PARKED: machine offboarding is not permitted on every Defender tenant yet, so
 // the whole removal side (recycle/purge listeners, per-model toggle, approval
 // queue UI) is disabled behind this flag. Only the findings sync is active.
 // Flip to true to restore it — code, tables and endpoints are all still there.
