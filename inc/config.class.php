@@ -8,6 +8,9 @@ class PluginDefendersyncConfig extends CommonDBTM
 {
     public static $rightname = 'config';
 
+    /** Never returned by the REST API, even encrypted. */
+    public static $undisclosedFields = ['client_secret'];
+
     public static function getTypeName($nb = 0): string
     {
         return __('DefenderSync', 'defendersync');
@@ -527,7 +530,10 @@ class PluginDefendersyncConfig extends CommonDBTM
             </div>
         </div>
 
-        <script>
+        <?php
+        // Printed through Html::scriptBlock() so GLPI adds its CSP nonce.
+        ob_start();
+        ?>
         function parseAjaxResponse(response) {
             return response.text().then(function (text) {
                 if (!text) {
@@ -752,7 +758,7 @@ class PluginDefendersyncConfig extends CommonDBTM
                     console.error('DefenderSync save error:', e);
                 });
         });
-        </script>
         <?php
+        echo Html::scriptBlock((string) ob_get_clean());
     }
 }

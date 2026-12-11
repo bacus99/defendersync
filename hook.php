@@ -9,6 +9,12 @@ function plugin_defendersync_install(): bool
     /** @var \DBmysql $DB */
     global $DB;
 
+    // Schema changes on existing tables go through GLPI's Migration (each
+    // addField / dropField / dropKey / addKey checks existence itself);
+    // CREATE TABLE stays a plain statement, as in GLPI core migrations.
+    // Data backfills use $DB->update().
+    $migration = new Migration(PLUGIN_DEFENDERSYNC_VERSION);
+
     // ── Fresh install ─────────────────────────────────────────────────────
     if (!$DB->tableExists('glpi_plugin_defendersync_configs')) {
         $DB->doQuery("CREATE TABLE `glpi_plugin_defendersync_configs` (
@@ -54,21 +60,36 @@ function plugin_defendersync_install(): bool
         // above currently refers to (round-robin across itemtypes when
         // batching — see PluginDefendersyncSync::run()). Default 'Computer'
         // preserves pre-1.1.0 behavior unchanged on upgrade.
-        if (!$DB->fieldExists('glpi_plugin_defendersync_configs', 'sync_itemtypes')) {
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_configs`
-                ADD `sync_itemtypes`       varchar(255) NOT NULL DEFAULT 'Computer' AFTER `sync_cursor`,
-                ADD `sync_active_itemtype` varchar(100) NOT NULL DEFAULT 'Computer' AFTER `sync_itemtypes`");
-        }
+        $migration->addField(
+            'glpi_plugin_defendersync_configs',
+            'sync_itemtypes',
+            "varchar(255) NOT NULL DEFAULT 'Computer'",
+            ['after' => 'sync_cursor']
+        );
+        $migration->addField(
+            'glpi_plugin_defendersync_configs',
+            'sync_active_itemtype',
+            "varchar(100) NOT NULL DEFAULT 'Computer'",
+            ['after' => 'sync_itemtypes']
+        );
     }
 
     // Poison-item stall counter next to the batching cursor (1.3.0): which item
     // the last runs were circuit-breaker-aborted on (<itemtype>#<id>) and how many runs in a row.
     // Additive; the defaults mean "no stall", i.e. the pre-1.3.0 state.
-    if (!$DB->fieldExists('glpi_plugin_defendersync_configs', 'sync_stall_count', false)) {
-        $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_configs`
-            ADD `sync_stall_item`  varchar(120) NOT NULL DEFAULT '' AFTER `sync_active_itemtype`,
-            ADD `sync_stall_count` int unsigned NOT NULL DEFAULT 0 AFTER `sync_stall_item`");
-    }
+    $migration->addField(
+        'glpi_plugin_defendersync_configs',
+        'sync_stall_item',
+        "varchar(120) NOT NULL DEFAULT ''",
+        ['after' => 'sync_active_itemtype']
+    );
+    $migration->addField(
+        'glpi_plugin_defendersync_configs',
+        'sync_stall_count',
+        'int unsigned NOT NULL DEFAULT 0',
+        ['after' => 'sync_stall_item']
+    );
+    $migration->migrationOneTable('glpi_plugin_defendersync_configs');
 
     // ── Per-uninstall-model toggle ─────────────────────────────────────────
     if (!$DB->tableExists('glpi_plugin_defendersync_models')) {
@@ -100,7 +121,7 @@ function plugin_defendersync_install(): bool
     // At-most-once approvals (1.3.0): claim_token / claimed_at / result on the
     // review queue, used by PluginDefendersyncDestructiveguard::claim() and
     // settle(). Additive and fieldExists-guarded.
-    if (!plugin_defendersync_claim_columns_install()) {
+    if (!plugin_defendersync_claim_columns_install($migration)) {
         return false;
     }
 
@@ -146,41 +167,35 @@ function plugin_defendersync_install(): bool
         // Device Status fields (healthStatus/onboardingStatus/osPlatform/
         // osVersion/deviceValue) — already present inline in the /api/machines/{id}
         // payload the sync fetches, so this is cache-schema-only, no new API call.
-        if (!$DB->fieldExists('glpi_plugin_defendersync_assets', 'sensor_health_status')) {
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_assets`
-                ADD `sensor_health_status` varchar(32) NOT NULL DEFAULT '' AFTER `match_status`,
-                ADD `onboarding_status`    varchar(32) NOT NULL DEFAULT '' AFTER `sensor_health_status`,
-                ADD `os_platform`          varchar(64) NOT NULL DEFAULT '' AFTER `onboarding_status`,
-                ADD `os_version`           varchar(32) NOT NULL DEFAULT '' AFTER `os_platform`,
-                ADD `device_value`         varchar(16) NOT NULL DEFAULT '' AFTER `os_version`");
+        $assetCols = [
+            'sensor_health_status' => ["varchar(32) NOT NULL DEFAULT ''", 'match_status'],
+            'onboarding_status'    => ["varchar(32) NOT NULL DEFAULT ''", 'sensor_health_status'],
+            'os_platform'          => ["varchar(64) NOT NULL DEFAULT ''", 'onboarding_status'],
+            'os_version'           => ["varchar(32) NOT NULL DEFAULT ''", 'os_platform'],
+            'device_value'         => ["varchar(16) NOT NULL DEFAULT ''", 'os_version'],
+            // Agent version, machine tags, Defender AV status — also inline in the
+            // /api/machines/{id} payload the sync already fetches, no new API call.
+            'agent_version'        => ["varchar(32) NOT NULL DEFAULT ''", 'device_value'],
+            'machine_tags'         => ["varchar(255) NOT NULL DEFAULT ''", 'agent_version'],
+            'defender_av_status'   => ["varchar(32) NOT NULL DEFAULT ''", 'machine_tags'],
+        ];
+        foreach ($assetCols as $col => [$type, $after]) {
+            $migration->addField('glpi_plugin_defendersync_assets', $col, $type, ['after' => $after]);
         }
-
-        // Agent version, machine tags, Defender AV status — also inline in the
-        // /api/machines/{id} payload the sync already fetches, no new API call.
-        if (!$DB->fieldExists('glpi_plugin_defendersync_assets', 'agent_version')) {
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_assets`
-                ADD `agent_version`      varchar(32)  NOT NULL DEFAULT '' AFTER `device_value`,
-                ADD `machine_tags`       varchar(255) NOT NULL DEFAULT '' AFTER `agent_version`,
-                ADD `defender_av_status` varchar(32)  NOT NULL DEFAULT '' AFTER `machine_tags`");
-        }
+        $migration->migrationOneTable('glpi_plugin_defendersync_assets');
 
         // Multi-itemtype cache key: computers_id → (itemtype, items_id).
         // Existing rows are all Computer (this table pre-dates NetworkEquipment
         // support), so the backfill is unconditional: itemtype = 'Computer',
         // items_id = computers_id.
-        if ($DB->fieldExists('glpi_plugin_defendersync_assets', 'computers_id')) {
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_assets`
-                ADD `itemtype` varchar(100) NOT NULL DEFAULT 'Computer' AFTER `id`,
-                ADD `items_id` int unsigned NOT NULL DEFAULT 0 AFTER `itemtype`");
-            $DB->doQuery("UPDATE `glpi_plugin_defendersync_assets`
-                SET `itemtype` = 'Computer', `items_id` = `computers_id`");
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_assets`
-                DROP INDEX `computer_machine`,
-                DROP INDEX `computers_id`,
-                DROP COLUMN `computers_id`,
-                ADD UNIQUE KEY `item_machine` (`itemtype`, `items_id`, `defender_machine_id`),
-                ADD KEY `item` (`itemtype`, `items_id`)");
-        }
+        plugin_defendersync_itemtype_key_upgrade(
+            $migration,
+            'glpi_plugin_defendersync_assets',
+            'id',
+            'computer_machine',
+            'item_machine',
+            ['itemtype', 'items_id', 'defender_machine_id']
+        );
     }
 
     // ── Vulnerability catalog + N-N link (3-table model) ──────────────────
@@ -232,26 +247,24 @@ function plugin_defendersync_install(): bool
         // Per-finding detection proof (installed software + fixing KB, from
         // /api/vulnerabilities/machinesVulnerabilities). Guard kept in case a
         // pre-release install exists without the column.
-        if (!$DB->fieldExists('glpi_plugin_defendersync_vulnerabilities_items', 'proof')) {
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_vulnerabilities_items`
-                ADD `proof` text DEFAULT NULL AFTER `status`");
-        }
+        $migration->addField(
+            'glpi_plugin_defendersync_vulnerabilities_items',
+            'proof',
+            'text DEFAULT NULL',
+            ['after' => 'status']
+        );
+        $migration->migrationOneTable('glpi_plugin_defendersync_vulnerabilities_items');
 
         // Multi-itemtype: computers_id → (itemtype, items_id). Same
         // unconditional backfill rationale as the assets table.
-        if ($DB->fieldExists('glpi_plugin_defendersync_vulnerabilities_items', 'computers_id')) {
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_vulnerabilities_items`
-                ADD `itemtype` varchar(100) NOT NULL DEFAULT 'Computer' AFTER `plugin_defendersync_vulnerabilities_id`,
-                ADD `items_id` int unsigned NOT NULL DEFAULT 0 AFTER `itemtype`");
-            $DB->doQuery("UPDATE `glpi_plugin_defendersync_vulnerabilities_items`
-                SET `itemtype` = 'Computer', `items_id` = `computers_id`");
-            $DB->doQuery("ALTER TABLE `glpi_plugin_defendersync_vulnerabilities_items`
-                DROP INDEX `vuln_computer`,
-                DROP INDEX `computers_id`,
-                DROP COLUMN `computers_id`,
-                ADD UNIQUE KEY `vuln_item` (`plugin_defendersync_vulnerabilities_id`, `itemtype`, `items_id`),
-                ADD KEY `item` (`itemtype`, `items_id`)");
-        }
+        plugin_defendersync_itemtype_key_upgrade(
+            $migration,
+            'glpi_plugin_defendersync_vulnerabilities_items',
+            'plugin_defendersync_vulnerabilities_id',
+            'vuln_computer',
+            'vuln_item',
+            ['plugin_defendersync_vulnerabilities_id', 'itemtype', 'items_id']
+        );
     }
 
     // ── Run history (1.3.0): one row per cron pass / manual sync ──────────────
@@ -261,9 +274,13 @@ function plugin_defendersync_install(): bool
 
     // ── AI agent inventory (1.4.0): 5 config columns + agents / agentmcps ──
     // Additive and re-runnable; the agent sync is off and dry-run is on.
-    if (!plugin_defendersync_agents_install()) {
+    if (!plugin_defendersync_agents_install($migration)) {
         return false;
     }
+
+    // Flush anything still queued (nothing is expected: every step above
+    // runs its own table).
+    $migration->executeMigration();
 
     // ── Plugin right: read-only access to the Defender Security tab ────────
     PluginDefendersyncProfile::install();
@@ -322,12 +339,16 @@ function plugin_defendersync_uninstall(): bool
         $cron->delete(['id' => $cron->getID()]);
     }
 
-    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_configs`");
-    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_models`");
-    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_reviews`");
-    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_assets`");
-    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_vulnerabilities`");
-    $DB->doQuery("DROP TABLE IF EXISTS `glpi_plugin_defendersync_vulnerabilities_items`");
+    foreach ([
+        'glpi_plugin_defendersync_configs',
+        'glpi_plugin_defendersync_models',
+        'glpi_plugin_defendersync_reviews',
+        'glpi_plugin_defendersync_assets',
+        'glpi_plugin_defendersync_vulnerabilities',
+        'glpi_plugin_defendersync_vulnerabilities_items',
+    ] as $table) {
+        $DB->dropTable($table, true);
+    }
 
     plugin_defendersync_runs_uninstall();
     plugin_defendersync_agents_uninstall();
@@ -382,7 +403,7 @@ function plugin_defendersync_runs_install(): bool
  * queue: claim_token, claimed_at (TIMESTAMP) and a result text for the
  * per-machine outcome shown to administrators. Additive, re-runnable.
  */
-function plugin_defendersync_claim_columns_install(): bool
+function plugin_defendersync_claim_columns_install(Migration $migration): bool
 {
     global $DB;
 
@@ -392,15 +413,10 @@ function plugin_defendersync_claim_columns_install(): bool
         if (!$DB->tableExists($table, false)) {
             return true;
         }
-        if (!$DB->fieldExists($table, 'claim_token', false)) {
-            $DB->doQuery("ALTER TABLE `$table` ADD `claim_token` VARCHAR(32) NULL DEFAULT NULL");
-        }
-        if (!$DB->fieldExists($table, 'claimed_at', false)) {
-            $DB->doQuery("ALTER TABLE `$table` ADD `claimed_at` TIMESTAMP NULL DEFAULT NULL");
-        }
-        if (!$DB->fieldExists($table, 'result', false)) {
-            $DB->doQuery("ALTER TABLE `$table` ADD `result` VARCHAR(500) NOT NULL DEFAULT ''");
-        }
+        $migration->addField($table, 'claim_token', 'VARCHAR(32) NULL DEFAULT NULL');
+        $migration->addField($table, 'claimed_at', 'TIMESTAMP NULL DEFAULT NULL');
+        $migration->addField($table, 'result', "VARCHAR(500) NOT NULL DEFAULT ''");
+        $migration->migrationOneTable($table);
     } catch (\Throwable $e) {
         \Toolbox::logInFile('defendersync', '[install] claim columns failed: ' . get_class($e) . "\n", true);
         return false;
@@ -409,13 +425,56 @@ function plugin_defendersync_claim_columns_install(): bool
     return true;
 }
 
+/**
+ * Pre-1.1.0 upgrade of a Computer-only table (assets, vulnerabilities_items):
+ * computers_id becomes (itemtype, items_id). Runs only while computers_id
+ * still exists. Every existing row is a Computer, so the backfill copies
+ * computers_id into items_id for the rows still at the new column's default.
+ *
+ * @param string[] $newUniqueFields
+ */
+function plugin_defendersync_itemtype_key_upgrade(
+    Migration $migration,
+    string $table,
+    string $itemtypeAfter,
+    string $oldUnique,
+    string $newUnique,
+    array $newUniqueFields
+): void {
+    global $DB;
+
+    if (!$DB->fieldExists($table, 'computers_id', false)) {
+        return;
+    }
+
+    $migration->addField($table, 'itemtype', "varchar(100) NOT NULL DEFAULT 'Computer'", ['after' => $itemtypeAfter]);
+    $migration->addField($table, 'items_id', 'int unsigned NOT NULL DEFAULT 0', ['after' => 'itemtype']);
+    $migration->migrationOneTable($table);
+
+    $DB->update(
+        $table,
+        [
+            'itemtype' => 'Computer',
+            'items_id' => new \Glpi\DBAL\QueryExpression($DB::quoteName('computers_id')),
+        ],
+        ['items_id' => 0]
+    );
+
+    $migration->dropKey($table, $oldUnique);
+    $migration->dropKey($table, 'computers_id');
+    $migration->dropField($table, 'computers_id');
+    $migration->addKey($table, ['itemtype', 'items_id'], 'item');
+    $migration->addKey($table, $newUniqueFields, $newUnique, 'UNIQUE');
+    $migration->migrationOneTable($table);
+}
+
 /** Uninstall: the runs table is plugin-owned history, safe to drop (the claim columns go with the reviews table). */
 function plugin_defendersync_runs_uninstall(): bool
 {
     global $DB;
 
     try {
-        $DB->doQuery('DROP TABLE IF EXISTS `glpi_plugin_defendersync_runs`');
+        $DB->dropTable('glpi_plugin_defendersync_runs', true);
     } catch (\Throwable $e) {
         \Toolbox::logInFile('defendersync', '[uninstall] runs table failed: ' . get_class($e) . "\n", true);
         return false;
@@ -433,24 +492,23 @@ function plugin_defendersync_runs_uninstall(): bool
  * Raw DDL through $DB->doQuery() inside try / catch, no SQL comments in the
  * DDL strings; dates are set from PHP, never from NOW().
  */
-function plugin_defendersync_agents_install(): bool
+function plugin_defendersync_agents_install(Migration $migration): bool
 {
     global $DB;
 
     try {
         $cfg  = 'glpi_plugin_defendersync_configs';
         $cols = [
-            'agent_sync_enabled'          => "tinyint(1) NOT NULL DEFAULT 0 AFTER `sync_stall_count`",
-            'agent_absent_dry_run'        => "tinyint(1) NOT NULL DEFAULT 1 AFTER `agent_sync_enabled`",
-            'agent_absent_pending'        => "int unsigned NOT NULL DEFAULT 0 AFTER `agent_absent_dry_run`",
-            'agent_absent_pending_reason' => "varchar(255) NOT NULL DEFAULT '' AFTER `agent_absent_pending`",
-            'agent_absent_approve_count'  => "int unsigned NOT NULL DEFAULT 0 AFTER `agent_absent_pending_reason`",
+            'agent_sync_enabled'          => ['tinyint(1) NOT NULL DEFAULT 0', 'sync_stall_count'],
+            'agent_absent_dry_run'        => ['tinyint(1) NOT NULL DEFAULT 1', 'agent_sync_enabled'],
+            'agent_absent_pending'        => ['int unsigned NOT NULL DEFAULT 0', 'agent_absent_dry_run'],
+            'agent_absent_pending_reason' => ["varchar(255) NOT NULL DEFAULT ''", 'agent_absent_pending'],
+            'agent_absent_approve_count'  => ['int unsigned NOT NULL DEFAULT 0', 'agent_absent_pending_reason'],
         ];
-        foreach ($cols as $col => $ddl) {
-            if (!$DB->fieldExists($cfg, $col, false)) {
-                $DB->doQuery("ALTER TABLE `$cfg` ADD `$col` $ddl");
-            }
+        foreach ($cols as $col => [$type, $after]) {
+            $migration->addField($cfg, $col, $type, ['after' => $after]);
         }
+        $migration->migrationOneTable($cfg);
 
         if (!$DB->tableExists('glpi_plugin_defendersync_agents', false)) {
             $DB->doQuery(
@@ -550,8 +608,8 @@ function plugin_defendersync_agents_uninstall(): bool
     global $DB;
 
     try {
-        $DB->doQuery('DROP TABLE IF EXISTS `glpi_plugin_defendersync_agentmcps`');
-        $DB->doQuery('DROP TABLE IF EXISTS `glpi_plugin_defendersync_agents`');
+        $DB->dropTable('glpi_plugin_defendersync_agentmcps', true);
+        $DB->dropTable('glpi_plugin_defendersync_agents', true);
     } catch (\Throwable $e) {
         \Toolbox::logInFile('defendersync', '[uninstall] AI agent tables failed: ' . get_class($e) . "\n", true);
         return false;

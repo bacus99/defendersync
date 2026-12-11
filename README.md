@@ -2,7 +2,7 @@
 
 Keeps **Microsoft Defender for Endpoint** in sync with GLPI: when a computer is retired in GLPI (status updated with an uninstall model such as **Recycle** or **Spare**, or purged from the trash), the matching machine is **offboarded** from Defender so it stops reporting on hardware that no longer exists. A daily cron also pulls each computer's Defender risk score and vulnerability findings into GLPI (Computer › **Defender Security** tab + a global vulnerability list under Assets). Since **1.4.0**, a second, optional daily job inventories the **local AI agents** (and their MCP servers) that Defender discovers on devices (Computer › **AI agents** tab + two lists under Assets): see [AI agent inventory](#ai-agent-inventory-140).
 
-Current version: **1.4.0** (GLPI 11).
+Current version: **1.4.1** (GLPI 11).
 
 > ⏸️ **Offboarding is currently PARKED.** Machine removal is not permitted on every Defender tenant yet, so the entire offboarding side (recycle/purge listeners, per-model toggle, approval queue) is disabled behind the `PLUGIN_DEFENDERSYNC_OFFBOARDING_ENABLED` flag in `setup.php` (set to `false`). **Only the findings sync and the AI agent inventory are active.** Flip the flag to `true` to restore it — the code, tables and endpoints are all still in place. The sections below describe the offboarding behaviour as it works once re-enabled.
 

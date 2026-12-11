@@ -122,8 +122,9 @@ class PluginDefendersyncModelconfig
         $url      = Plugin::getWebDir('defendersync', true) . '/ajax/savemodel.php';
         $okMsg    = __('DefenderSync setting saved', 'defendersync');
         $failMsg  = __('Save failed: ', 'defendersync');
+        // Printed through Html::scriptBlock() so GLPI adds its CSP nonce.
+        ob_start();
         ?>
-        <script>
         (function () {
             var cb = document.getElementById('defendersync_model_toggle');
             if (!cb) { return; }
@@ -141,7 +142,9 @@ class PluginDefendersyncModelconfig
                             glpi_toast_info(<?= json_encode($okMsg) ?>);
                         } else {
                             sw.checked = !sw.checked; // revert UI to real state
-                            glpi_toast_error(<?= json_encode($failMsg) ?> + (j.error || ''));
+                            var d = document.createElement('div');
+                            d.textContent = String(j.error || '');
+                            glpi_toast_error(<?= json_encode($failMsg) ?> + d.innerHTML);
                         }
                     })
                     .catch(function (e) {
@@ -151,7 +154,7 @@ class PluginDefendersyncModelconfig
                     });
             });
         })();
-        </script>
         <?php
+        echo Html::scriptBlock((string) ob_get_clean());
     }
 }

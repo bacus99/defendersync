@@ -921,10 +921,14 @@ class PluginDefendersyncSecurity extends CommonGLPI
         $html  = '<button type="button" class="btn btn-sm btn-outline-primary" id="dfs-syncnow">'
             . '<i class="ti ti-refresh me-1"></i>' . htmlspecialchars($label) . '</button>';
 
-        $html .= '<script>'
-            . '(function () {'
+        // Html::scriptBlock() adds GLPI's CSP nonce. j.error carries server
+        // text (the exception message, which may quote the upstream response
+        // body) and glpi_toast_error() renders HTML: escape it first.
+        $html .= Html::scriptBlock(
+            '(function () {'
             . '  var btn = document.getElementById("dfs-syncnow");'
             . '  if (!btn) { return; }'
+            . '  var esc = function (s) { var d = document.createElement("div"); d.textContent = String(s); return d.innerHTML; };'
             . '  btn.addEventListener("click", function () {'
             . '    btn.disabled = true;'
             . '    btn.innerHTML = \'<span class="spinner-border spinner-border-sm me-1"></span>\' + ' . json_encode($working) . ';'
@@ -945,7 +949,7 @@ class PluginDefendersyncSecurity extends CommonGLPI
             . '          if (j.matched > 0) { glpi_toast_info(' . json_encode($okMsg) . '); } else { glpi_toast_info(' . json_encode($noneMsg) . '); }'
             . '          window.location.reload();'
             . '        } else {'
-            . '          glpi_toast_error(' . json_encode($failMsg) . ' + (j.error || ""));'
+            . '          glpi_toast_error(' . json_encode($failMsg) . ' + esc(j.error || ""));'
             . '          btn.disabled = false;'
             . '          btn.innerHTML = \'<i class="ti ti-refresh me-1"></i>\' + ' . json_encode($label) . ';'
             . '        }'
@@ -957,7 +961,7 @@ class PluginDefendersyncSecurity extends CommonGLPI
             . '      });'
             . '  });'
             . '})();'
-            . '</script>';
+        );
 
         return $html;
     }

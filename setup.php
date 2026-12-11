@@ -8,13 +8,13 @@
  * inventories local AI agents and their MCP servers from the Defender XDR
  * AgentsInfo table (Microsoft Graph advanced hunting).
  *
- * @version 1.4.0
+ * @version 1.4.1
  * @license GPL-3.0-or-later
  */
 
 use Glpi\Plugin\Hooks;
 
-define('PLUGIN_DEFENDERSYNC_VERSION',          '1.4.0');
+define('PLUGIN_DEFENDERSYNC_VERSION',          '1.4.1');
 define('PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION', '11.0.0');
 define('PLUGIN_DEFENDERSYNC_MAX_GLPI_VERSION', '11.99.99');
 
@@ -164,6 +164,9 @@ function plugin_version_defendersync(): array
         'author'       => 'Christian Bernard',
         'license'      => 'GPL-3.0-or-later',
         'homepage'     => 'https://github.com/bacus99/defendersync',
+        // Every script goes through Html::scriptBlock() (CSP nonce), no inline
+        // event handler (read by GLPI >= 11.0.15).
+        'csp_compliant' => true,
         'requirements' => [
             'glpi' => [
                 'min' => PLUGIN_DEFENDERSYNC_MIN_GLPI_VERSION,

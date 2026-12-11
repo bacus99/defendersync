@@ -58,8 +58,8 @@ DefenderSync keeps **Microsoft Defender for Endpoint** in sync with the GLPI CMD
 
 ```
 defendersync/
-├── setup.php                    version (1.4.0), hooks, autoload map, prerequisites (curl)
-├── hook.php                     install/uninstall — 9 tables (incl. runs, claim columns, agents, agentmcps) + 2 CronTasks register/unregister
+├── setup.php                    version (1.4.1), hooks, autoload map, prerequisites (curl)
+├── hook.php                     install/uninstall — 9 tables (incl. runs, claim columns, agents, agentmcps) + 2 CronTasks register/unregister; ALTERs through `Migration` (1.4.1), CREATE TABLE plain, backfills via `$DB->update()`
 ├── inc/
 │   ├── config.class.php         singleton config + tab on Setup › General (+ pending-review UI, AI agent section since 1.4.0)
 │   ├── computerlistener.class.php  recycle/purge listeners, offboarding orchestration
@@ -67,7 +67,7 @@ defendersync/
 │   ├── review.class.php         approval queue for offboardings (add/list/approve/reject, claim/settle since 1.3.0)
 │   ├── sync.class.php           cron findings sync (machines + findings cache); SUPPORTED_ITEMTYPES registry
 │   ├── security.class.php       Defender Security tab (findings view), on Computer + NetworkEquipment
-│   ├── vulnerability.class.php  global vulnerability list itemtype + reverse view (affected items, any itemtype)
+│   ├── vulnerability.class.php  global vulnerability list itemtype + reverse view (affected items, any itemtype; restricted to the itemtype READ right + active entities since 1.4.1)
 │   ├── exposure.class.php       pull API for other plugins (impact360 card); forComputer() wraps forItem(); agentsForComputer() (1.4.0)
 │   ├── profile.class.php        3 plugin rights (+ RIGHT_AGENT 1.4.0) + Profile-form rights matrix
 │   ├── defenderapi.class.php    Defender for Endpoint API client (OAuth2, OData paging) on the resilient HTTP helper
@@ -118,9 +118,12 @@ Tables (9):
 - **Recycle ≠ purge.** The uninstall plugin recycles by `update()`, not `purge()` — that's why the `plugin_uninstall_before` hook exists here; `PRE_ITEM_PURGE` alone misses recycles (lesson inherited from nexposesync 1.1.0).
 - **Secrets:** the client secret is stored encrypted at rest via `GLPIKey` in the configs table. Never write it to the log; never echo it back into forms in clear.
 - **Logging:** operations go to `GLPI_LOG_DIR/defendersync.log` (item names, match results, offboardings, errors). Exception: the AI agent sync (`[DefenderSync AI agents]` lines) logs counts, `agent#<id>` labels and exception classes only, never row content (agent text and MCP commands are attacker-influenced and may hold secrets).
-- **Agent / MCP text is untrusted** (a crafted local agent manifest controls it): every view escapes it (`htmlspecialchars`, ENT_QUOTES | ENT_SUBSTITUTE, tooltips included); the config page toasts escape server text through `dfsEsc()`.
+- **Agent / MCP text is untrusted** (a crafted local agent manifest controls it): every view escapes it (`htmlspecialchars`, ENT_QUOTES | ENT_SUBSTITUTE, tooltips included); the config page toasts escape server text through `dfsEsc()`, the Sync now and model toggle toasts through the same textContent trick (1.4.1).
+- **Entity scope of plugin views.** The vulnerability catalog is global (CVEs), but anything naming a GLPI item must be entity-restricted: the vulnerability page's affected-items list keeps only items whose itemtype the user can view and whose entity is active (`getEntitiesRestrictCriteria`, recursion honoured); its count is the filtered count. Keep that when adding a reverse view.
+- **CSP (1.4.1, `csp_compliant` => true in `setup.php`):** every script goes through `Html::scriptBlock()` (GLPI adds the nonce); no `<script>` tag, no inline `on*=` handler, no `javascript:` URL. Templated blocks use `ob_start()` ... `echo Html::scriptBlock((string) ob_get_clean())`.
+- **`client_secret` is in `$undisclosedFields`** of `PluginDefendersyncConfig` (never returned by the API); the plugin itself reads it through `getConfig()` (`$DB->request`), which is unaffected.
 - **Soft dependency** on `pluginsGLPI/uninstall` — the plugin must keep working (purge path only) when the uninstall plugin is absent.
-- **No local PHP** on the dev machine; `php -l` runs on the GLPI server / CI. Use PowerShell (the Bash tool fails here).
+- **Local PHP:** PHP 8.3 CLI at `C:\php\php.exe` (not on `PATH`): `php -l` every touched file; GLPI is not installed locally, so GLPI-calling code is only syntax-checked. CI lint stays the canonical gate. Use PowerShell (the Bash tool fails here).
 
 ## Sync-resilience helpers (1.3.0; AI agent sync wired in 1.4.0)
 

@@ -1,8 +1,40 @@
 # Changelog
 
-## Unreleased
+## 1.4.1 — 2026-12-11
+
+Fixes from the GLPI plugin catalog review, plus the expandable proof /
+description display change below. No schema change.
+
+### Security
+- **Vulnerability page: affected items are restricted to the user's
+  entities.** The "Affected items" list of a vulnerability listed every
+  Computer / NetworkEquipment linked to the CVE, in every entity (name, link,
+  status, installed-software proof). It now keeps only items of an itemtype
+  the user can read and whose entity is in the active entities (recursive
+  items of parent entities included); the "Affected items (N)" count is taken
+  from that filtered set. Rows of purged items are no longer listed.
+- **"Sync now" error toast escapes the server text.** The error comes from the
+  exception message, which can quote up to 300 chars of the Defender response
+  body, and `glpi_toast_error()` renders HTML. Same escaping on the per-model
+  offboarding toggle toast.
+- **`client_secret` is undisclosed** (`$undisclosedFields`): the REST API no
+  longer returns it (it was encrypted, but still returned to config READ).
 
 ### Changed
+- **CSP:** the three inline scripts (config page, Security tab "Sync now",
+  per-model toggle) are printed through `Html::scriptBlock()`, which adds
+  GLPI's CSP nonce; the plugin declares `csp_compliant` (no inline script or
+  event handler left).
+- **Install / upgrade** run the column, index and key changes through GLPI's
+  `Migration` (`addField` / `dropField` / `dropKey` / `addKey`, each checks
+  existence first) and the pre-1.1.0 `computers_id` backfills through
+  `$DB->update()`; tables are dropped with `$DB->dropTable()`. `CREATE TABLE`
+  stays a plain statement, as in GLPI core migrations. Same resulting schema.
+- **Packaging:** `download_url` points at the release tarball built by
+  `build.ps1` (top folder `defendersync/`), not GitHub's source archive
+  (`defendersync-<version>/`, which the marketplace cannot install).
+
+### Changed (display)
 - **Detection proof and description are readable in full.** The Security tab
   (and the proof column of the vulnerability page) cut the proof at 120 chars
   and the description at 90, with the rest only in a hover tooltip. Both now
