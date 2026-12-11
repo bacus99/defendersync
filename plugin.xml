@@ -52,8 +52,8 @@ DefenderSync maintient Microsoft Defender for Endpoint et la CMDB de GLPI synchr
    <versions>
       <version>
          <num>1.4.0</num>
-         <compatibility>~11.0</compatibility>
-         <download_url>https://github.com/bacus99/defendersync/releases/download/1.4.0/glpi-defendersync-1.4.0.tar.bz2</download_url>
+         <compatibility>~11.0.6+</compatibility>
+         <download_url>https://github.com/bacus99/defendersync/archive/refs/tags/1.4.0.zip</download_url>
       </version>
    </versions>
 
