@@ -1,5 +1,5 @@
 # Build a release tarball for the GLPI plugin catalog.
-# Output: dist/glpi-defendersync-<VERSION>.tar.bz2
+# Output: dist/glpi-defendersync-<VERSION>.tar.gz
 
 [CmdletBinding()]
 param(
@@ -24,7 +24,7 @@ $plugin = 'defendersync'
 $work   = Join-Path $PSScriptRoot ".build"
 $stage  = Join-Path $work $plugin
 $dist   = Join-Path $PSScriptRoot "dist"
-$out    = Join-Path $dist "glpi-$plugin-$Version.tar.bz2"
+$out    = Join-Path $dist "glpi-$plugin-$Version.tar.gz"
 
 # Read .glpiignore patterns
 $ignoreFile = Join-Path $PSScriptRoot ".glpiignore"
@@ -66,10 +66,10 @@ $rcArgs = @(
 & robocopy @rcArgs | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
 
-# Produce the .tar.bz2 (tar.exe ships with Windows 10+ and Linux/macOS)
+# Produce the .tar.gz (tar.exe ships with Windows 10+ and Linux/macOS)
 Push-Location $work
 try {
-    & tar -cjf $out $plugin
+    & tar -czf $out $plugin
     if ($LASTEXITCODE -ne 0) { throw "tar failed with code $LASTEXITCODE" }
 } finally {
     Pop-Location
